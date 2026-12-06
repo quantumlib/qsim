@@ -33,7 +33,7 @@
 #include <omp.h>
 #endif
 
-#include "gate_batch_runner.h"
+#include "gate_batch_types.h"
 #include "operation_base.h"
 #include "qubit_layout.h"
 #include "qubit_swap.h"

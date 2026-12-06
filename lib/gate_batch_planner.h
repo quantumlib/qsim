@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "gate.h"
+#include "gate_batch_types.h"
 #include "operation_base.h"
 #include "qubit_layout.h"
 
@@ -411,38 +412,6 @@ class PendingGateList {
   std::size_t first_pending_ = 0;
 };
 
-// The batch chosen by the planner. `uses_qubit` marks the qubits the admitted
-// gates target; those above the tile are swapped in before the batch runs.
-struct GateBatchPlan {
-  explicit GateBatchPlan(unsigned num_qubits) : uses_qubit(num_qubits, 0) {}
-
-  // Adds the gate to the batch and marks its target qubits as used.
-  template <typename FP>
-  void AddGate(const PendingGate<FP>& gate) {
-    gate_indices.push_back(gate.index);
-    for (unsigned q : gate.TargetQubits()) uses_qubit[q] = 1;
-  }
-
-  bool HasGates() const { return !gate_indices.empty(); }
-  std::size_t NumGates() const { return gate_indices.size(); }
-
-  // Measured in gates admitted. A batch that needs swaps pays kSwapPassCost
-  // once for the swap pass over the state, plus kSwapPairCost per qubit it
-  // swaps into the tile.
-  double Score() const {
-    constexpr double kSwapPassCost = 0.5;
-    constexpr double kSwapPairCost = 1.0 / 16.0;
-    const auto swap_cost =
-        num_swaps == 0 ? 0.0 : kSwapPassCost + kSwapPairCost * num_swaps;
-    return NumGates() - swap_cost;
-  }
-
-  std::vector<std::size_t> gate_indices;
-  std::vector<char> uses_qubit;
-  // Qubits the batch uses that are stored above the tile; set by the planner.
-  unsigned num_swaps = 0;
-};
-
 template <typename FP>
 class GateBatchPlanner {
  public:
@@ -467,6 +436,7 @@ class GateBatchPlanner {
   // it does not count against the lookahead budget.
   GateBatchPlan PlanNextGateBatch() const {
     GateBatchPlan best_plan(zones_.num_qubits);
+    double best_score = 0;
     unsigned seeds_used = 0;  // `<=` below: the first, greedy seed is free
     for (const auto* gate = pending_gates_.NextPending();
          gate != nullptr && seeds_used <= max_lookahead_seeds_;
@@ -474,7 +444,9 @@ class GateBatchPlanner {
       RemapSlotSet seed(zones_.num_qubits);
       if (!TryAdmitQubits(gate->TargetQubits(), seed)) continue;
       auto plan = BuildCandidatePlan(seed);
-      if (!best_plan.HasGates() || plan.Score() > best_plan.Score()) {
+      const double score = Score(plan);
+      if (best_plan.NumGates() == 0 || score > best_score) {
+        best_score = score;
         best_plan = std::move(plan);
       }
     }
@@ -546,13 +518,12 @@ class GateBatchPlanner {
          gate = pending_gates_.NextPending(gate)) {
       if (deferred.CanRunAhead(*gate) &&
           TryAdmitQubits(gate->TargetQubits(), slots)) {
-        plan.AddGate(*gate);
+        plan.AddGate(gate->index, gate->TargetQubits());
       } else {
         deferred.Add(*gate);
       }
     }
 
-    plan.num_swaps = CountSwapsNeeded(plan);
     return plan;
   }
 
@@ -574,10 +545,21 @@ class GateBatchPlanner {
     return true;
   }
 
+  // Score in units of gates admitted. Swapping incurs one pass over the
+  // state plus a cost for each target swapped into the tile.
+  double Score(const GateBatchPlan& plan) const {
+    constexpr double kSwapPassCost = 0.5;
+    constexpr double kSwapPairCost = 1.0 / 16.0;
+    const unsigned num_swaps = CountSwapsNeeded(plan);
+    const double swap_cost =
+        num_swaps == 0 ? 0.0 : kSwapPassCost + kSwapPairCost * num_swaps;
+    return plan.NumGates() - swap_cost;
+  }
+
   unsigned CountSwapsNeeded(const GateBatchPlan& plan) const {
     unsigned count = 0;
     for (unsigned q = 0; q < zones_.num_qubits; ++q) {
-      if (plan.uses_qubit[q] &&
+      if (plan.TargetQubitMask()[q] &&
           layout_.PhysicalPositionOf(q) >= zones_.tile_qubits) {
         ++count;
       }

@@ -72,6 +72,7 @@
 
 #include "gate.h"
 #include "gate_batch_planner.h"
+#include "gate_batch_types.h"
 #include "matrix.h"
 #include "operation_base.h"
 #include "qubit_layout.h"
@@ -80,16 +81,6 @@
 namespace qsim {
 
 namespace gate_batch_internal {
-
-template <typename FP>
-struct ExecutableGate {
-  Qubits qubits;
-  Matrix<FP> matrix;
-  Qubits controls;                 // physical positions inside the tile
-  uint64_t control_values = 0;     // bit i belongs to controls[i]
-  uint64_t tile_control_mask = 0;  // positions relative to the tile index
-  uint64_t tile_control_values = 0;
-};
 
 template <typename T, typename = void>
 struct HasMaxFusedSize : std::false_type {};
@@ -471,7 +462,7 @@ class GateBatchRunner {
     const auto plan = TimeHostWork(simulation_stats_.plan_seconds, [&] {
       return planner.PlanNextGateBatch();
     });
-    if (!plan.HasGates()) {
+    if (plan.NumGates() == 0) {
       IO::errorf(
           "qsim_gate_batch: a gate does not fit the remap slots "
           "of %u tile qubits; use a larger tile_qubits.\n",
@@ -480,7 +471,7 @@ class GateBatchRunner {
     }
 
     MoveQubitsIntoZone(
-        plan.uses_qubit, zones_.eviction_floor, zones_.tile_qubits);
+        plan.TargetQubitMask(), zones_.eviction_floor, zones_.tile_qubits);
 
     const auto executable_gates =
         TimeHostWork(simulation_stats_.fuse_seconds, [&] {
@@ -489,7 +480,7 @@ class GateBatchRunner {
           return BuildExecutableGates(batch_gates);
         });
     if (!executable_gates) return false;
-    pending_gates.MarkApplied(plan.gate_indices);
+    pending_gates.MarkApplied(plan.PendingGateIndices());
 
     ExecuteFusedGates(*executable_gates);
     ++simulation_stats_.num_gate_batches;
@@ -610,7 +601,7 @@ class GateBatchRunner {
     // Gates sharing any target or control retain their order. Independent
     // gates share layers so the fuser can combine them.
     std::vector<unsigned> next_time(zones_.num_qubits, 0);
-    for (std::size_t idx : plan.gate_indices) {
+    for (std::size_t idx : plan.PendingGateIndices()) {
       const auto& gate = pending_gates[idx];
       unsigned time = 0;
       for (unsigned q : gate.Qubits()) time = std::max(time, next_time[q]);
