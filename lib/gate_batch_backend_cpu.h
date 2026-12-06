@@ -106,7 +106,7 @@ struct TilePartition {
   int64_t num_tiles;
 };
 
-// Loop policy injected into Factory::Simulator via ReplaceFor so the backend
+// Loop policy injected into the simulator via ReplaceFor so the backend
 // controls OpenMP threading outside ApplyGate instead of spawning a parallel
 // region per gate:
 //   - Multi-tile: an outer `omp parallel for` assigns whole tiles to threads,
@@ -156,14 +156,14 @@ struct ReplaceFor<SimulatorT<For, Rest...>, NewFor> {
 
 }  // namespace gate_batch_internal
 
-template <typename IO, typename Factory>
+template <typename IO, typename Simulator>
 class CpuGateBatchBackend {
  public:
-  using StateSpace = typename Factory::StateSpace;
+  using StateSpace = typename Simulator::StateSpace;
   using State = typename StateSpace::State;
   using fp_type = typename StateSpace::fp_type;
   using TileSimulator = typename gate_batch_internal::ReplaceFor<
-      typename Factory::Simulator, gate_batch_internal::TileFor>::type;
+      Simulator, gate_batch_internal::TileFor>::type;
   using TileStateSpace = typename TileSimulator::StateSpace;
   using ExecutableGate = gate_batch_internal::ExecutableGate<fp_type>;
 

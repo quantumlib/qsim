@@ -134,15 +134,10 @@ int main(int argc, char* argv[]) {
     SetFlushToZeroAndDenormalsAreZeros();
   }
 
-  struct Factory {
-    using Simulator = qsim::Simulator<For>;
-    using StateSpace = Simulator::StateSpace;
-  };
-
-  using StateSpace = Factory::StateSpace;
+  using Backend = CpuGateBatchBackend<IO, Simulator<For>>;
+  using StateSpace = Backend::StateSpace;
   using State = StateSpace::State;
   using Fuser = MultiQubitGateFuser<IO>;
-  using Backend = CpuGateBatchBackend<IO, Factory>;
   using Runner = GateBatchRunner<IO, Fuser, Backend>;
 
   StateSpace state_space(opt.num_threads);
