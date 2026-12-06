@@ -27,11 +27,12 @@
 #include "../lib/circuit_qsim_parser.h"
 #include "../lib/formux.h"
 #include "../lib/fuser_mqubit.h"
+#include "../lib/gate_batch_backend_cpu.h"
+#include "../lib/gate_batch_runner.h"
 #include "../lib/io.h"
 #include "../lib/io_file.h"
 #include "../lib/operation.h"
 #include "../lib/qubit_layout.h"
-#include "../lib/run_qsim_gate_batch.h"
 #include "../lib/simmux.h"
 #include "../lib/util_cpu.h"
 
@@ -134,21 +135,17 @@ int main(int argc, char* argv[]) {
   }
 
   struct Factory {
-    Factory(unsigned num_threads) : num_threads(num_threads) {}
     using Simulator = qsim::Simulator<For>;
     using StateSpace = Simulator::StateSpace;
-    StateSpace CreateStateSpace() const { return StateSpace(num_threads); }
-    Simulator CreateSimulator() const { return Simulator(num_threads); }
-    unsigned num_threads;
   };
 
-  using Simulator = Factory::Simulator;
-  using StateSpace = Simulator::StateSpace;
+  using StateSpace = Factory::StateSpace;
   using State = StateSpace::State;
   using Fuser = MultiQubitGateFuser<IO>;
-  using Runner = QSimGateBatchRunner<IO, Fuser, Factory>;
+  using Backend = CpuGateBatchBackend<IO, Factory>;
+  using Runner = GateBatchRunner<IO, Fuser, Backend>;
 
-  auto state_space = Factory(opt.num_threads).CreateStateSpace();
+  StateSpace state_space(opt.num_threads);
   QubitMappedState<State> state(state_space.Create(circuit.num_qubits));
   if (state_space.IsNull(state.state)) {
     IO::errorf("not enough memory: is the number of qubits too large?\n");
@@ -165,7 +162,7 @@ int main(int argc, char* argv[]) {
   param.num_threads = opt.num_threads;
   param.verbosity = opt.verbosity;
 
-  if (Runner::Run(param, Factory(opt.num_threads), circuit, state)) {
+  if (Runner::Run(param, circuit, state)) {
     PrintAmplitudes(circuit.num_qubits, state_space, state);
   }
 

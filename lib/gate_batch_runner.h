@@ -140,14 +140,18 @@ class GateBatchRunner {
     unsigned max_lookahead_seeds = 64;
   };
 
-  // Leaves `state` in standard qubit order.
-  template <typename Circuit>
-  static bool Run(
-      const Parameter& param, const Circuit& circuit, State& state) {
+  // Run with either state type and discard the measurement record.
+  template <typename Circuit, typename OutputState,
+            std::enable_if_t<std::is_same_v<OutputState, State> ||
+                                 std::is_same_v<OutputState, QubitMappedState>,
+                             int> = 0>
+  static bool Run(const Parameter& param, const Circuit& circuit,
+                  OutputState& state) {
     std::vector<MeasurementResult> discarded_results;
     return Run(param, circuit, state, discarded_results);
   }
 
+  // Appends measurements and leaves the state in standard qubit order.
   template <typename Circuit>
   static bool Run(const Parameter& param, const Circuit& circuit, State& state,
                   std::vector<MeasurementResult>& measurement_results) {
@@ -156,14 +160,7 @@ class GateBatchRunner {
                          QubitOrderOnExit::kRestoreIdentity);
   }
 
-  // Leaves `state` permuted, with `state.layout` describing the order.
-  template <typename Circuit>
-  static bool Run(const Parameter& param, const Circuit& circuit,
-                  QubitMappedState& state) {
-    std::vector<MeasurementResult> discarded_results;
-    return Run(param, circuit, state, discarded_results);
-  }
-
+  // Appends measurements and retains the final layout in state.layout.
   template <typename Circuit>
   static bool Run(const Parameter& param, const Circuit& circuit,
                   QubitMappedState& state,

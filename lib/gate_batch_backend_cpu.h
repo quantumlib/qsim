@@ -12,20 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// CPU backend and entry point for the gate-batched runner.
+// CPU backend for the gate-batched runner.
 
-#ifndef RUN_QSIM_GATE_BATCH_H_
-#define RUN_QSIM_GATE_BATCH_H_
+#ifndef GATE_BATCH_BACKEND_CPU_H_
+#define GATE_BATCH_BACKEND_CPU_H_
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <optional>
-#include <random>
 #include <thread>
-#include <type_traits>
-#include <utility>
 #include <vector>
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -335,53 +332,6 @@ class CpuGateBatchBackend {
   TileSimulator tile_sim_;
 };
 
-template <typename IO, typename Fuser, typename Factory,
-          typename RGen = std::mt19937>
-class QSimGateBatchRunner final
-    : public GateBatchRunner<IO, Fuser, CpuGateBatchBackend<IO, Factory>,
-                             RGen> {
-  using Base =
-      GateBatchRunner<IO, Fuser, CpuGateBatchBackend<IO, Factory>, RGen>;
-
-  template <typename T>
-  using EnableIfFactory =
-      std::enable_if_t<std::is_same_v<std::decay_t<T>, Factory>, int>;
-
- public:
-  using Simulator = typename Factory::Simulator;
-  using typename Base::MeasurementResult;
-  using typename Base::Parameter;
-  using typename Base::QubitMappedState;
-  using typename Base::State;
-  using typename Base::StateSpace;
-  using Base::Run;
-
-  // Takes a State or a QubitMappedState; see GateBatchRunner::Run. The
-  // factory, state_space, and simulator arguments are accepted for QSimRunner
-  // compatibility and not used.
-  template <
-      typename FactoryArg, typename... Args, EnableIfFactory<FactoryArg> = 0>
-  static bool Run(const Parameter& param, FactoryArg&&, Args&&... args) {
-    return Base::Run(param, std::forward<Args>(args)...);
-  }
-
-  // Explicit vector parameter allows braced-init-list `times_to_measure_at`.
-  template <typename Circuit, typename MeasurementFunc>
-  static bool Run(
-      const Parameter& param, const Factory&,
-      const std::vector<unsigned>& times_to_measure_at, const Circuit& circuit,
-      MeasurementFunc measure) {
-    return Base::Run(param, times_to_measure_at, circuit, std::move(measure));
-  }
-
-  template <typename Circuit, typename... Args>
-  static bool Run(
-      const Parameter& param, const Circuit& circuit, const StateSpace&,
-      const Simulator&, Args&&... args) {
-    return Base::Run(param, circuit, std::forward<Args>(args)...);
-  }
-};
-
 }  // namespace qsim
 
-#endif  // RUN_QSIM_GATE_BATCH_H_
+#endif  // GATE_BATCH_BACKEND_CPU_H_
