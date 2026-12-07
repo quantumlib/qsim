@@ -382,15 +382,14 @@ class GateBatchRunner {
 
   bool ExecuteThroughTimeStep(
       PendingGateList& pending_gates, std::size_t& boundary_index,
-      unsigned time_step, std::size_t gate_end,
+      std::optional<unsigned> time_step, std::size_t gate_end,
       std::vector<MeasurementResult>& measurement_results) {
     const auto& boundaries = pending_gates.MeasurementBoundaries();
-    while (boundary_index < boundaries.size() &&
-           boundaries[boundary_index].measurement.time <= time_step) {
-      if (!ExecuteGatesUntil(
-              pending_gates, boundaries[boundary_index].gate_end) ||
-          !Measure(boundaries[boundary_index].measurement,
-                   measurement_results)) {
+    while (boundary_index < boundaries.size()) {
+      const auto& boundary = boundaries[boundary_index];
+      if (time_step && boundary.measurement.time > *time_step) break;
+      if (!ExecuteGatesUntil(pending_gates, boundary.gate_end) ||
+          !Measure(boundary.measurement, measurement_results)) {
         return false;
       }
       ++boundary_index;
@@ -401,17 +400,8 @@ class GateBatchRunner {
   bool ExecuteRemainingOperations(
       PendingGateList& pending_gates, std::size_t& boundary_index,
       std::vector<MeasurementResult>& measurement_results) {
-    const auto& boundaries = pending_gates.MeasurementBoundaries();
-    while (boundary_index < boundaries.size()) {
-      if (!ExecuteGatesUntil(
-              pending_gates, boundaries[boundary_index].gate_end) ||
-          !Measure(boundaries[boundary_index].measurement,
-                   measurement_results)) {
-        return false;
-      }
-      ++boundary_index;
-    }
-    return ExecuteGatesUntil(pending_gates, pending_gates.Size());
+    return ExecuteThroughTimeStep(pending_gates, boundary_index, std::nullopt,
+                                  pending_gates.Size(), measurement_results);
   }
 
   bool ValidateParameters() const {
