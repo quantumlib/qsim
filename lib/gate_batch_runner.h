@@ -35,7 +35,7 @@
 //   tile index  Select which tile an amplitude belongs to; controls may stay
 //               here, but targets must be brought into the tile.
 //
-// Planning (GateBatchPlanner) walks the pending gates in circuit order and
+// The default lookahead planner walks the pending gates in circuit order and
 // admits each gate whose targets fit into the remap slots and that may
 // run before every gate deferred so far. It tries several starting sets of
 // remap slots ("seeds") and keeps the batch with the best score: gates
@@ -90,17 +90,55 @@ struct HasMaxFusedSize<
     T, std::void_t<decltype(std::declval<T>().max_fused_size)>>
     : std::true_type {};
 
+// Select disjoint physical swaps that move wanted qubits from positions
+// >= zone_end into unwanted slots in [zone_begin, zone_end). The caller
+// supplies a zone with enough slots. Prefer the highest available slots.
+struct GreedyQubitPlacement {
+  static std::vector<PositionSwap> PlanSwaps(
+      const QubitLayout& layout, const std::vector<char>& wanted,
+      unsigned zone_begin, unsigned zone_end) {
+    std::vector<PositionSwap> swaps;
+    auto evict_position = zone_end;
+
+    for (unsigned q = 0; q < wanted.size(); ++q) {
+      if (!wanted[q]) continue;
+      const auto position = layout.PhysicalPositionOf(q);
+      if (position < zone_end) continue;
+
+      do {
+        assert(evict_position > zone_begin);
+        --evict_position;
+      } while (wanted[layout.LogicalQubitAt(evict_position)]);
+      swaps.push_back({evict_position, position});
+    }
+
+    return swaps;
+  }
+};
+
 }  // namespace gate_batch_internal
 
-template <typename IO, typename Fuser, typename Backend,
-          typename RGen = std::mt19937>
+// Derive from these defaults to override either algorithm independently.
+template <typename FP>
+struct DefaultGateBatchAlgorithms {
+  using GateBatchPlanner = gate_batch_internal::LookaheadGateBatchPlanner<FP>;
+  using QubitPlacement = gate_batch_internal::GreedyQubitPlacement;
+};
+
+// For multi-tile runs, GateBatchPlanner reads the zones, pending gates,
+// current layout, and lookahead budget. PlanNextGateBatch() selects gates
+// from the active window in a legal order, with targets that fit the remap slots.
+template <typename IO, typename Fuser, typename GateBatchBackend,
+          typename RGen = std::mt19937,
+          typename GateBatchAlgorithms =
+              DefaultGateBatchAlgorithms<typename GateBatchBackend::fp_type>>
 class GateBatchRunner {
  public:
-  using StateSpace = typename Backend::StateSpace;
-  using State = typename Backend::State;
+  using StateSpace = typename GateBatchBackend::StateSpace;
+  using State = typename GateBatchBackend::State;
   using MeasurementResult = typename StateSpace::MeasurementResult;
   using QubitMappedState = qsim::QubitMappedState<State>;
-  using fp_type = typename Backend::fp_type;
+  using fp_type = typename GateBatchBackend::fp_type;
   static_assert(
       std::is_same_v<fp_type, float>,
       "GateBatchRunner requires a float state space.");
@@ -113,6 +151,9 @@ class GateBatchRunner {
       "(use MultiQubitGateFuser).");
 
  private:
+  using GateBatchPlanner = typename GateBatchAlgorithms::GateBatchPlanner;
+  using QubitPlacement = typename GateBatchAlgorithms::QubitPlacement;
+
   template <typename MeasurementFunc>
   using EnableIfMeasurementFunc = std::enable_if_t<
       std::is_invocable_v<
@@ -120,13 +161,13 @@ class GateBatchRunner {
       int>;
 
  public:
-  struct Parameter : public Fuser::Parameter, public Backend::Parameter {
+  struct Parameter : public Fuser::Parameter, public GateBatchBackend::Parameter {
     Parameter() { this->max_fused_size = 3; }
 
     // Unset lets the backend choose; a set value is used as given.
     std::optional<unsigned> tile_qubits;
     uint64_t seed = 1;
-    unsigned min_eviction_floor = Backend::kDefaultEvictionFloor;
+    unsigned min_eviction_floor = GateBatchBackend::kDefaultEvictionFloor;
     // Most lookahead seeds the planner tries per batch; see PlanNextGateBatch.
     unsigned max_lookahead_seeds = 64;
   };
@@ -182,7 +223,7 @@ class GateBatchRunner {
       const Parameter& param,
       const std::vector<unsigned>& times_to_measure_at,
       const Circuit& circuit, MeasurementFunc measure) {
-    StateSpace state_space = Backend::CreateStateSpace(param);
+    StateSpace state_space = GateBatchBackend::CreateStateSpace(param);
     State state = state_space.Create(circuit.num_qubits);
     if (state_space.IsNull(state)) {
       IO::errorf("not enough memory: is the number of qubits too large?\n");
@@ -201,7 +242,6 @@ class GateBatchRunner {
   using MappedGate = std::variant<Gate<fp_type>, ControlledGate<fp_type>>;
   using PendingGateList = gate_batch_internal::PendingGateList<fp_type>;
   using ExecutableGate = gate_batch_internal::ExecutableGate<fp_type>;
-  using GateBatchPlanner = gate_batch_internal::GateBatchPlanner<fp_type>;
   using GateBatchPlan = gate_batch_internal::GateBatchPlan;
   using QubitZones = gate_batch_internal::QubitZones;
   using CircuitError = gate_batch_internal::CircuitError;
@@ -378,10 +418,10 @@ class GateBatchRunner {
       IO::errorf("qsim_gate_batch: max_fused_size must be at least 2.\n");
       return false;
     }
-    if (param_.max_fused_size > Backend::kMaxGateQubits) {
+    if (param_.max_fused_size > GateBatchBackend::kMaxGateQubits) {
       IO::errorf(
           "qsim_gate_batch: max_fused_size must be at most %u.\n",
-          Backend::kMaxGateQubits);
+          GateBatchBackend::kMaxGateQubits);
       return false;
     }
     return true;
@@ -492,7 +532,7 @@ class GateBatchRunner {
       const Circuit& circuit,
       const std::vector<unsigned>& times_to_measure_at = {}) {
     auto result = PendingGateList::FromCircuit(
-        circuit, Backend::kMaxGateQubits, Backend::kMaxControlledGateQubits,
+        circuit, GateBatchBackend::kMaxGateQubits, GateBatchBackend::kMaxControlledGateQubits,
         times_to_measure_at);
     if (const auto* error = std::get_if<CircuitError>(&result)) {
       IO::errorf("qsim_gate_batch: %s.\n",
@@ -545,33 +585,13 @@ class GateBatchRunner {
     LogHotZonePlacement(usage_scores, num_swaps);
   }
 
-  // Swaps each wanted qubit stored at or above zone_end into a position in
-  // [zone_begin, zone_end) held by an unwanted qubit, taking positions from the
-  // top of the zone down. Updates both the layout and the state, and returns
-  // the number of swaps.
-  //
-  // The zone always has enough unwanted positions, so eviction never reaches
-  // below zone_begin: the hot zone holds exactly as many positions as there
-  // are hot qubits, and a batch plan's wanted qubits outside the hot and lane
-  // zones never outnumber the remap slots.
   std::size_t MoveQubitsIntoZone(
       const std::vector<char>& wanted, unsigned zone_begin, unsigned zone_end) {
-    std::vector<PositionSwap> swaps;
-    auto evict_position = zone_end;
-
-    for (unsigned q = 0; q < wanted.size(); ++q) {
-      if (!wanted[q]) continue;
-      const auto position = layout_.PhysicalPositionOf(q);
-      if (position < zone_end) continue;
-
-      do {
-        assert(evict_position > zone_begin);
-        --evict_position;
-      } while (wanted[layout_.LogicalQubitAt(evict_position)]);
-      swaps.push_back({evict_position, position});
-      layout_.SwapPhysicalPositions(evict_position, position);
+    const auto swaps =
+        QubitPlacement::PlanSwaps(layout_, wanted, zone_begin, zone_end);
+    for (const auto& swap : swaps) {
+      layout_.SwapPhysicalPositions(swap.pos_a, swap.pos_b);
     }
-
     ApplySwapsToState(swaps);
     return swaps.size();
   }
@@ -714,7 +734,7 @@ class GateBatchRunner {
 
   ExecutableGate MakeExecutableFusedGate(FusedGate<fp_type>& fused) const {
     // Fused qubits are sorted, so the last index determines tile containment.
-    assert(fused.qubits.size() <= Backend::kMaxGateQubits);
+    assert(fused.qubits.size() <= GateBatchBackend::kMaxGateQubits);
     assert(fused.qubits.empty() || fused.qubits.back() < zones_.tile_qubits);
     ExecutableGate gate;
     gate.qubits = std::move(fused.qubits);
@@ -765,7 +785,7 @@ class GateBatchRunner {
   // `backend_to_sync`, if given, before and after so the time covers the
   // backend work itself rather than the call that enqueued it.
   struct ScopedTimer {
-    ScopedTimer(double& seconds, Backend* backend_to_sync = nullptr)
+    ScopedTimer(double& seconds, GateBatchBackend* backend_to_sync = nullptr)
         : seconds(seconds), backend(backend_to_sync) {
       if (backend) backend->Synchronize();
       start = GetTime();
@@ -776,7 +796,7 @@ class GateBatchRunner {
     }
 
     double& seconds;
-    Backend* backend;
+    GateBatchBackend* backend;
     double start;
   };
 
@@ -831,7 +851,7 @@ class GateBatchRunner {
   }
 
   const Parameter& param_;
-  Backend backend_;
+  GateBatchBackend backend_;
   QubitZones zones_;
   QubitLayout& layout_;
   RGen rgen_;

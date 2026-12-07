@@ -413,13 +413,13 @@ class PendingGateList {
 };
 
 template <typename FP>
-class GateBatchPlanner {
+class LookaheadGateBatchPlanner {
  public:
   using PendingGateList = gate_batch_internal::PendingGateList<FP>;
 
   // Reads `pending_gates` and `layout` at each PlanNextGateBatch call, so it
   // always plans from the current state; both must outlive the planner.
-  GateBatchPlanner(
+  LookaheadGateBatchPlanner(
       const QubitZones& zones, const PendingGateList& pending_gates,
       const QubitLayout& layout, unsigned max_lookahead_seeds)
       : zones_(zones),

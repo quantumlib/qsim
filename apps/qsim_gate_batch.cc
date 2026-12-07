@@ -136,12 +136,11 @@ int main(int argc, char* argv[]) {
 
   using Backend = CpuGateBatchBackend<IO, Simulator<For>>;
   using StateSpace = Backend::StateSpace;
-  using State = StateSpace::State;
   using Fuser = MultiQubitGateFuser<IO>;
   using Runner = GateBatchRunner<IO, Fuser, Backend>;
 
   StateSpace state_space(opt.num_threads);
-  QubitMappedState<State> state(state_space.Create(circuit.num_qubits));
+  Runner::QubitMappedState state(state_space.Create(circuit.num_qubits));
   if (state_space.IsNull(state.state)) {
     IO::errorf("not enough memory: is the number of qubits too large?\n");
     return 1;
