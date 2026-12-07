@@ -71,10 +71,10 @@
 #include <vector>
 
 #include "gate.h"
+#include "gate_batch_mapping.h"
 #include "gate_batch_pending_gates.h"
 #include "gate_batch_planner.h"
 #include "gate_batch_types.h"
-#include "matrix.h"
 #include "operation_base.h"
 #include "qubit_layout.h"
 #include "util.h"
@@ -240,7 +240,7 @@ class GateBatchRunner {
  private:
   // Gate qubit indices have been mapped through QubitLayout to physical bit
   // positions.
-  using MappedGate = std::variant<Gate<fp_type>, ControlledGate<fp_type>>;
+  using MappedGate = gate_batch_internal::MappedGate<fp_type>;
   using PendingGateList = gate_batch_internal::PendingGateList<fp_type>;
   using ExecutableGate = gate_batch_internal::ExecutableGate<fp_type>;
   using GateBatchPlan = gate_batch_internal::GateBatchPlan;
@@ -426,7 +426,7 @@ class GateBatchRunner {
     mapped_gates.reserve(pending_gates.Size());
     for (const auto* gate = pending_gates.NextPending(); gate != nullptr;
          gate = pending_gates.NextPending(gate)) {
-      mapped_gates.push_back(MakeMappedGate(*gate, gate->gate->time));
+      mapped_gates.push_back(MakeMappedGate(*gate, layout_, gate->gate->time));
       indices.push_back(gate->index);
     }
 
@@ -617,78 +617,13 @@ class GateBatchRunner {
       unsigned time = 0;
       for (unsigned q : gate.Qubits()) time = std::max(time, next_time[q]);
       for (unsigned q : gate.Qubits()) next_time[q] = time + 1;
-      batch_gates.push_back(MakeMappedGate(gate, time));
+      batch_gates.push_back(MakeMappedGate(gate, layout_, time));
     }
     std::stable_sort(batch_gates.begin(), batch_gates.end(),
-                     [](const MappedGate& a, const MappedGate& b) {
+                     [](const auto& a, const auto& b) {
                        return OpTime(a) < OpTime(b);
                      });
     return batch_gates;
-  }
-
-  // Target matrix order and control-value order are independent. Sorting the
-  // mapped controls must move each required value with its control qubit.
-  MappedGate MakeMappedGate(
-      const gate_batch_internal::PendingGate<fp_type>& pending,
-      unsigned time) const {
-    auto target = MakePhysicalGate(*pending.gate, layout_, time);
-    if (pending.controlled_gate == nullptr) return target;
-
-    struct MappedControl {
-      unsigned position;
-      unsigned value;
-    };
-    const auto& raw = *pending.controlled_gate;
-    std::vector<MappedControl> controls;
-    controls.reserve(raw.controlled_by.size());
-    for (unsigned i = 0; i < raw.controlled_by.size(); ++i) {
-      controls.push_back({layout_.PhysicalPositionOf(raw.controlled_by[i]),
-                          unsigned((raw.cmask >> i) & 1)});
-    }
-    std::sort(
-        controls.begin(), controls.end(),
-        [](const MappedControl& a, const MappedControl& b) {
-          return a.position < b.position;
-        });
-
-    ControlledGate<fp_type> physical;
-    static_cast<Gate<fp_type>&>(physical) = std::move(target);
-    physical.cmask = 0;
-    for (const MappedControl& control : controls) {
-      physical.cmask |=
-          uint64_t{control.value} << physical.controlled_by.size();
-      physical.controlled_by.push_back(control.position);
-    }
-    return physical;
-  }
-
-  // Returns `raw_gate` rewritten to act on the physical positions that `layout`
-  // stores its logical qubits at, with the qubits sorted as the simulator
-  // expects.
-  static Gate<fp_type> MakePhysicalGate(
-      const Gate<fp_type>& raw_gate, const QubitLayout& layout, unsigned time) {
-    // kind, params and swapped keep their zero defaults; the fuser ignores
-    // them.
-    Gate<fp_type> physical_gate{};
-    physical_gate.time = time;
-    for (unsigned q : raw_gate.qubits) {
-      physical_gate.qubits.push_back(layout.PhysicalPositionOf(q));
-    }
-    physical_gate.matrix = raw_gate.matrix;
-    NormalizeGateQubitOrder(physical_gate.qubits, physical_gate.matrix);
-    return physical_gate;
-  }
-
-  // Sorts the qubits in ascending order, as the simulator expects, and permutes
-  // the matrix to match.
-  static void NormalizeGateQubitOrder(
-      Qubits& qubits, Matrix<fp_type>& matrix) {
-    if (qubits.size() < 2) return;
-    auto permutation = NormalToGateOrderPermutation(qubits);
-    if (!permutation.empty()) {
-      MatrixShuffle(permutation, qubits.size(), matrix);
-      std::sort(qubits.begin(), qubits.end());
-    }
   }
 
   std::optional<std::vector<ExecutableGate>> BuildExecutableGates(
