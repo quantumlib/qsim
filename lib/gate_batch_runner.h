@@ -71,6 +71,7 @@
 #include <vector>
 
 #include "gate.h"
+#include "gate_batch_pending_gates.h"
 #include "gate_batch_planner.h"
 #include "gate_batch_types.h"
 #include "matrix.h"
