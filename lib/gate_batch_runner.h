@@ -21,14 +21,12 @@
 // and runs the whole batch over each tile in one pass over memory.
 //
 // Each logical qubit lives at a physical bit position of the amplitude index
-// (see QubitLayout). Positions are divided into four zones:
+// (see QubitLayout). Positions are divided into three zones:
 //
-// 0           lane_qubits      eviction_floor     tile_qubits       num_qubits
-// | lane zone |    hot zone    |    remap zone    | tile index bits |
+// 0           lane_qubits                         tile_qubits       num_qubits
+// | lane zone |            remap zone             | tile index bits |
 //
 //   lane zone   SIMD lanes; never remapped.
-//   hot zone    Filled once, before the first batch, with the most-used
-//               qubits; never evicted afterwards.
 //   remap zone  Remap slots. Before each batch, qubits the batch needs that sit
 //               above tile_qubits are swapped into slots held by qubits the
 //               batch does not need.
@@ -46,7 +44,6 @@
 //   GateBatchRunner::Run
 //     SimulateCircuit / SimulateCircuitWithCallback
 //       PrepareSimulation          validate parameters, extract gates/boundaries
-//       FillHotZone                place frequently used targets, once
 //       ExecuteThroughTimeStep     drain measurements and gates up to a window
 //       ExecuteRemainingOperations drain remaining measurement boundaries/gates
 //         ExecuteGatesUntil        drain gates before a boundary
@@ -168,7 +165,6 @@ class GateBatchRunner {
     // Unset lets the backend choose; a set value is used as given.
     std::optional<unsigned> tile_qubits;
     uint64_t seed = 1;
-    unsigned min_eviction_floor = GateBatchBackend::kDefaultEvictionFloor;
     // Most lookahead seeds the planner tries per batch; see PlanNextGateBatch.
     unsigned max_lookahead_seeds = 64;
   };
@@ -284,9 +280,7 @@ class GateBatchRunner {
       QubitLayout& layout)
       : param_(param),
         backend_(param, num_qubits, state),
-        zones_(
-            QubitZones::ForBackend(
-                backend_, num_qubits, param.min_eviction_floor)),
+        zones_(QubitZones::ForBackend(backend_, num_qubits)),
         layout_(layout),
         rgen_(param.seed) {
     assert(layout_.NumQubits() == num_qubits);
@@ -308,9 +302,6 @@ class GateBatchRunner {
     if (!pending_gates) return false;
 
     const auto simulation_start = StartSimulationClock();
-    if (!zones_.IsSingleTile() && pending_gates->Size() != 0) {
-      FillHotZone(*pending_gates);
-    }
     std::size_t boundary_index = 0;
     if (!ExecuteRemainingOperations(
             *pending_gates, boundary_index, measurement_results)) {
@@ -332,9 +323,6 @@ class GateBatchRunner {
     if (!pending_gates) return false;
 
     const auto simulation_start = StartSimulationClock();
-    if (!zones_.IsSingleTile() && pending_gates->Size() != 0) {
-      FillHotZone(*pending_gates);
-    }
 
     if (!circuit.ops.empty()) {
       std::vector<MeasurementResult> discarded_results;
@@ -374,9 +362,6 @@ class GateBatchRunner {
     });
     if (!pending_gates) return std::nullopt;
     simulation_stats_.num_raw_gates = unsigned(pending_gates->Size());
-    zones_ = QubitZones::ForBackend(
-        backend_, zones_.num_qubits, param_.min_eviction_floor,
-        pending_gates->MaxTargetQubits());
     return pending_gates;
   }
 
@@ -502,7 +487,7 @@ class GateBatchRunner {
     }
 
     MoveQubitsIntoZone(
-        plan.TargetQubitMask(), zones_.eviction_floor, zones_.tile_qubits);
+        plan.TargetQubitMask(), zones_.lane_qubits, zones_.tile_qubits);
 
     const auto executable_gates =
         TimeHostWork(simulation_stats_.fuse_seconds, [&] {
@@ -533,50 +518,7 @@ class GateBatchRunner {
     return std::move(std::get<PendingGateList>(result));
   }
 
-  std::vector<uint64_t> ComputeQubitUsageScores(
-      const PendingGateList& pending_gates) const {
-    std::vector<uint64_t> scores(zones_.num_qubits, 0);
-    for (std::size_t idx = 0; idx < pending_gates.Size(); ++idx) {
-      const auto& qubits = pending_gates[idx].TargetQubits();
-      for (unsigned q : qubits) scores[q] += qubits.size();
-    }
-    return scores;
-  }
-
-  static std::vector<char> SelectHighestScoringQubits(
-      const std::vector<uint64_t>& scores, Qubits candidates, unsigned count) {
-    assert(count <= candidates.size());
-    std::stable_sort(
-        candidates.begin(), candidates.end(),
-        [&scores](unsigned a, unsigned b) { return scores[a] > scores[b]; });
-
-    std::vector<char> selected(scores.size(), 0);
-    for (unsigned i = 0; i < count; ++i) selected[candidates[i]] = 1;
-    return selected;
-  }
-
-  void FillHotZone(const PendingGateList& pending_gates) {
-    if (zones_.NumHotSlots() == 0) return;
-
-    // Lane qubits never move, so only qubits stored above the lanes can be
-    // made hot.
-    Qubits candidates;
-    for (unsigned q = 0; q < zones_.num_qubits; ++q) {
-      if (layout_.PhysicalPositionOf(q) >= zones_.lane_qubits) {
-        candidates.push_back(q);
-      }
-    }
-
-    const auto usage_scores = ComputeQubitUsageScores(pending_gates);
-    const auto is_hot = SelectHighestScoringQubits(
-        usage_scores, std::move(candidates), zones_.NumHotSlots());
-
-    const auto num_swaps =
-        MoveQubitsIntoZone(is_hot, zones_.lane_qubits, zones_.eviction_floor);
-    LogHotZonePlacement(usage_scores, num_swaps);
-  }
-
-  std::size_t MoveQubitsIntoZone(
+  void MoveQubitsIntoZone(
       const std::vector<char>& wanted, unsigned zone_begin, unsigned zone_end) {
     const auto swaps =
         QubitPlacement::PlanSwaps(layout_, wanted, zone_begin, zone_end);
@@ -584,7 +526,6 @@ class GateBatchRunner {
       layout_.SwapPhysicalPositions(swap.pos_a, swap.pos_b);
     }
     ApplySwapsToState(swaps);
-    return swaps.size();
   }
 
   void ApplySwapsToState(const std::vector<PositionSwap>& swaps) {
@@ -742,21 +683,6 @@ class GateBatchRunner {
     return work();
   }
 
-  void LogHotZonePlacement(
-      const std::vector<uint64_t>& usage_scores,
-      std::size_t num_initial_swaps) const {
-    if (param_.verbosity <= 1) return;
-
-    IO::messagef(
-        "hot zone [%u,%u):", zones_.lane_qubits, zones_.eviction_floor);
-    for (unsigned p = zones_.lane_qubits; p < zones_.eviction_floor; ++p) {
-      const auto q = layout_.LogicalQubitAt(p);
-      IO::messagef(
-          " q%u(%llu)", q, static_cast<unsigned long long>(usage_scores[q]));
-    }
-    IO::messagef("; %u initial swaps.\n", unsigned(num_initial_swaps));
-  }
-
   void LogSimulationSummary(double simulation_start) const {
     if (param_.verbosity == 0) return;
 
@@ -778,7 +704,7 @@ class GateBatchRunner {
 
   const Parameter& param_;
   GateBatchBackend backend_;
-  QubitZones zones_;
+  const QubitZones zones_;
   QubitLayout& layout_;
   RGen rgen_;
 

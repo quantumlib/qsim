@@ -33,51 +33,26 @@ namespace gate_batch_internal {
 // The zone boundaries of the physical bit-position layout, fixed for the whole
 // run:
 //
-// 0           lane_qubits      eviction_floor     tile_qubits       num_qubits
-// | lane zone |    hot zone    |    remap zone    | tile index bits |
+// 0           lane_qubits                         tile_qubits       num_qubits
+// | lane zone |            remap zone             | tile index bits |
 struct QubitZones {
   template <typename Backend>
-  static QubitZones ForBackend(
-      const Backend& backend, unsigned num_qubits,
-      unsigned min_eviction_floor,
-      unsigned max_target_qubits = kMinRemapSlots) {
+  static QubitZones ForBackend(const Backend& backend, unsigned num_qubits) {
     QubitZones zones;
     zones.num_qubits = num_qubits;
     zones.tile_qubits = backend.TileQubits();
     zones.lane_qubits = backend.LaneQubits();
-    zones.eviction_floor =
-        zones.ComputeEvictionFloor(min_eviction_floor, max_target_qubits);
     return zones;
   }
 
   bool IsSingleTile() const { return tile_qubits == num_qubits; }
-  unsigned NumHotSlots() const { return eviction_floor - lane_qubits; }
-  unsigned NumRemapSlots() const { return tile_qubits - eviction_floor; }
-  unsigned TileQubitsAboveLanes() const {
+  unsigned NumRemapSlots() const {
     return tile_qubits > lane_qubits ? tile_qubits - lane_qubits : 0u;
   }
 
-  unsigned lane_qubits = 0;     // end of the lane zone
-  unsigned eviction_floor = 0;  // end of the hot zone
-  unsigned tile_qubits = 0;     // end of the remap zone
+  unsigned lane_qubits = 0;  // end of the lane zone (start of the remap zone)
+  unsigned tile_qubits = 0;  // end of the remap zone
   unsigned num_qubits = 0;
-
- private:
-  static constexpr unsigned kMinRemapSlots = 2;
-
-  unsigned ComputeEvictionFloor(
-      unsigned min_eviction_floor, unsigned max_target_qubits) const {
-    if (IsSingleTile()) return tile_qubits;
-
-    const auto min_remap_slots = std::max(kMinRemapSlots, max_target_qubits);
-    const auto slots_above_min_floor = tile_qubits > min_eviction_floor
-                                           ? tile_qubits - min_eviction_floor
-                                           : 0u;
-    const auto remap_slots = std::min(
-        TileQubitsAboveLanes(),
-        std::max(slots_above_min_floor, min_remap_slots));
-    return tile_qubits - remap_slots;
-  }
 };
 
 template <typename FP>
@@ -123,8 +98,8 @@ class LookaheadGateBatchPlanner {
 
  private:
   // The logical qubits holding a remap slot in a candidate batch, grown as
-  // gates are admitted. Qubits below the eviction floor stay in the tile for
-  // free and are never added.
+  // gates are admitted. Lane qubits stay in the tile for free and are never
+  // added.
   class RemapSlotSet {
    public:
     explicit RemapSlotSet(unsigned num_qubits)
@@ -196,7 +171,7 @@ class LookaheadGateBatchPlanner {
   }
 
   bool NeedsRemapSlot(unsigned q) const {
-    return layout_.PhysicalPositionOf(q) >= zones_.eviction_floor;
+    return layout_.PhysicalPositionOf(q) >= zones_.lane_qubits;
   }
 
   // Adds the gate's qubits to `slots` if the remap zone has room for them.

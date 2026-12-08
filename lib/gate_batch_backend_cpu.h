@@ -175,8 +175,6 @@ class CpuGateBatchBackend {
   static constexpr unsigned kMaxGateQubits = 6;
   // Common controlled-target limit across CPU simulators.
   static constexpr unsigned kMaxControlledGateQubits = 4;
-  // Floor of 5 balances remap budget against swap-pass span length.
-  static constexpr unsigned kDefaultEvictionFloor = 5;
 
   template <typename RunnerParameter>
   static StateSpace CreateStateSpace(const RunnerParameter& param) {

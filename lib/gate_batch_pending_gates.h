@@ -248,7 +248,6 @@ class PendingGateList {
   }
 
   std::size_t Size() const { return gates_.size(); }
-  unsigned MaxTargetQubits() const { return max_target_qubits_; }
   const PendingGate& operator[](std::size_t i) const { return gates_[i]; }
 
   const std::vector<MeasurementBoundary>& MeasurementBoundaries() const {
@@ -326,8 +325,6 @@ class PendingGateList {
       const GateType& gate, unsigned max_qubits, CircuitError too_many) {
     if (gate.qubits.size() > max_qubits) return too_many;
     gates_.emplace_back(gate, gates_.size());
-    max_target_qubits_ =
-        std::max(max_target_qubits_, unsigned(gate.qubits.size()));
     return CircuitError::kOk;
   }
 
@@ -351,7 +348,6 @@ class PendingGateList {
 
   std::vector<MeasurementBoundary> measurement_boundaries_;
   std::size_t gate_end_ = 0;
-  unsigned max_target_qubits_ = 0;
   std::vector<PendingGate> gates_;
   std::vector<char> applied_;
   // Every gate before this index is applied.
