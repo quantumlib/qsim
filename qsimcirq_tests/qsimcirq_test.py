@@ -681,6 +681,74 @@ def test_select_moment_expectation_values(mode: str):
         assert np.allclose(result, expected_results[i])
 
 
+@pytest.mark.parametrize("mode", ["noiseless", "noisy"])
+def test_moment_expectation_values_parameterized(mode: str):
+    q0, q1 = cirq.LineQubit.range(2)
+    theta = sympy.Symbol("theta")
+    phi = sympy.Symbol("phi")
+    circuit = cirq.Circuit(
+        cirq.Moment(cirq.rx(theta)(q0)),
+        cirq.Moment(cirq.ry(phi)(q1)),
+        cirq.Moment(cirq.CNOT(q0, q1)),
+    )
+    if mode == "noisy":
+        circuit.append(NoiseTrigger().on(q0))
+
+    resolver = cirq.ParamResolver({theta: np.pi / 2, phi: np.pi / 3})
+    qsim_simulator = qsimcirq.QSimSimulator()
+    qsim_result = qsim_simulator.simulate_moment_expectation_values(
+        circuit, [cirq.Z(q0), cirq.Z(q1)], resolver
+    )
+
+    cirq_simulator = cirq.Simulator()
+    resolved = cirq.resolve_parameters(circuit, resolver)
+    for m in range(3):
+        sub_circuit = cirq.Circuit(resolved[: m + 1])
+        expected = cirq_simulator.simulate_expectation_values(
+            sub_circuit, [cirq.Z(q0), cirq.Z(q1)], qubit_order=[q0, q1]
+        )
+        assert np.allclose(qsim_result[m], expected, atol=1e-6)
+
+
+def test_moment_expectation_values_with_noise():
+    q0, q1 = cirq.LineQubit.range(2)
+    circuit = cirq.Circuit(
+        cirq.Moment(cirq.X(q0)),
+        cirq.Moment(cirq.X(q0)),
+        cirq.Moment(cirq.H(q1)),
+    )
+    # Deterministic bit flip after every moment flips q0 back to |0> after
+    # moment 0, and again after moment 1, while H(q1) + X(q1) preserves <Z(q1)> == 0.
+    qsim_simulator = qsimcirq.QSimSimulator(noise=cirq.bit_flip(1.0))
+    qsim_result = qsim_simulator.simulate_moment_expectation_values(
+        circuit, [cirq.Z(q0), cirq.Z(q1)], {}
+    )
+    assert np.allclose(qsim_result[0], [1.0, -1.0], atol=1e-6)
+    assert np.allclose(qsim_result[1], [1.0, 1.0], atol=1e-6)
+    assert np.allclose(qsim_result[2], [-1.0, 0.0], atol=1e-6)
+
+    # Also verify indexed map lookups align with noisy moments.
+    qsim_indexed = qsim_simulator.simulate_moment_expectation_values(
+        circuit, {0: cirq.Z(q0), 2: cirq.Z(q0)}, {}
+    )
+    assert np.allclose(qsim_indexed, [[1.0], [-1.0]], atol=1e-6)
+
+
+def test_moment_expectation_values_out_of_range():
+    q0 = cirq.LineQubit(0)
+    circuit = cirq.Circuit(cirq.X(q0), cirq.H(q0))
+    qsim_simulator = qsimcirq.QSimSimulator()
+
+    with pytest.raises(IndexError, match="Moment index -1 out of range"):
+        _ = qsim_simulator.simulate_moment_expectation_values(
+            circuit, {-1: cirq.Z(q0)}, {}
+        )
+    with pytest.raises(IndexError, match="Moment index 2 out of range"):
+        _ = qsim_simulator.simulate_moment_expectation_values(
+            circuit, {2: cirq.Z(q0)}, {}
+        )
+
+
 def test_expectation_values_terminal_measurement_check():
     a, b = [
         cirq.GridQubit(0, 0),
@@ -2219,6 +2287,25 @@ def test_cirq_qsim_circuit_memoization_simulate_expectation_values_sweep(mode: s
             circuit, [psum1, psum2], params
         )
         assert cirq.approx_eq(qsim_result, cirq_result, atol=1e-5)
+
+
+@pytest.mark.parametrize("mode", ["noiseless", "noisy"])
+def test_cirq_qsim_circuit_memoization_qubit_order(mode: str):
+    qsim_sim = qsimcirq.QSimSimulator(circuit_memoization_size=4)
+    q0, q1 = cirq.LineQubit.range(2)
+    circuit = cirq.Circuit(cirq.X(q0), cirq.I(q1))
+    if mode == "noisy":
+        circuit.append(NoiseTrigger().on(q0))
+
+    amps_01 = qsim_sim.compute_amplitudes(circuit, [0b01, 0b10], qubit_order=[q0, q1])
+    amps_10 = qsim_sim.compute_amplitudes(circuit, [0b01, 0b10], qubit_order=[q1, q0])
+    assert cirq.approx_eq(amps_01, [0.0, 1.0], atol=1e-6)
+    assert cirq.approx_eq(amps_10, [1.0, 0.0], atol=1e-6)
+
+    state_01 = qsim_sim.simulate(circuit, qubit_order=[q0, q1]).final_state_vector
+    state_10 = qsim_sim.simulate(circuit, qubit_order=[q1, q0]).final_state_vector
+    assert cirq.approx_eq(state_01, np.array([0, 0, 1, 0], dtype=np.complex64))
+    assert cirq.approx_eq(state_10, np.array([0, 1, 0, 0], dtype=np.complex64))
 
 
 def test_qsimcirq_identity_expectation_value():
