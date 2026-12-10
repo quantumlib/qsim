@@ -1114,6 +1114,25 @@ TEST(MPSStateSpaceTest, SampleComplex){
 
 }
 
+TEST(MPSStateSpaceTest, SampleEmptyResultsVector) {
+  const unsigned num_samples = 32;
+  auto ss = MPSStateSpace<For, float>(1);
+  auto mps = ss.Create(3, 2);
+  auto scratch = ss.Create(3, 2);
+  auto scratch2 = ss.Create(3, 2);
+  ss.SetStateZero(mps);
+
+  std::vector<std::vector<bool>> results;
+  ss.Sample(mps, scratch, scratch2, num_samples, 42, &results);
+  ASSERT_EQ(results.size(), num_samples);
+  for (const auto& sample : results) {
+    ASSERT_EQ(sample.size(), 3u);
+    EXPECT_FALSE(sample[0]);
+    EXPECT_FALSE(sample[1]);
+    EXPECT_FALSE(sample[2]);
+  }
+}
+
 }  // namespace
 }  // namespace mps
 }  // namespace qsim
