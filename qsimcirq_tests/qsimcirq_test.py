@@ -2297,12 +2297,8 @@ def test_cirq_qsim_circuit_memoization_qubit_order(mode: str):
     if mode == "noisy":
         circuit.append(NoiseTrigger().on(q0))
 
-    amps_01 = qsim_sim.compute_amplitudes(
-        circuit, [0b01, 0b10], qubit_order=[q0, q1]
-    )
-    amps_10 = qsim_sim.compute_amplitudes(
-        circuit, [0b01, 0b10], qubit_order=[q1, q0]
-    )
+    amps_01 = qsim_sim.compute_amplitudes(circuit, [0b01, 0b10], qubit_order=[q0, q1])
+    amps_10 = qsim_sim.compute_amplitudes(circuit, [0b01, 0b10], qubit_order=[q1, q0])
     assert cirq.approx_eq(amps_01, [0.0, 1.0], atol=1e-6)
     assert cirq.approx_eq(amps_10, [1.0, 0.0], atol=1e-6)
 
