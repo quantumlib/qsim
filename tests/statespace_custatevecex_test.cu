@@ -108,6 +108,50 @@ TYPED_TEST(StateSpaceCuStateVecExTest, BulkSetAmplDefault) {
 //  TestBulkSetAmplitudeDefault(factory);
 }
 
+// Regression test for https://github.com/quantumlib/qsim/issues/1145:
+// operations on a state split across devices must not change the caller's
+// current CUDA device.
+TEST(StateSpaceCuStateVecExTest, PreservesCurrentDevice) {
+  int num_devices = 0;
+  ASSERT_EQ(cudaGetDeviceCount(&num_devices), cudaSuccess);
+  if (num_devices < 2) {
+    GTEST_SKIP() << "Needs at least two visible GPUs.";
+  }
+
+  using StateSpace = Factory<float>::StateSpace;
+  StateSpace state_space = Factory<float>().CreateStateSpace();
+
+  auto current_device = []() {
+    int device = -1;
+    EXPECT_EQ(cudaGetDevice(&device), cudaSuccess);
+    return device;
+  };
+
+  ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+
+  auto state1 = state_space.Create(10);
+  auto state2 = state_space.Create(10);
+  ASSERT_FALSE(state_space.IsNull(state1));
+  ASSERT_FALSE(state_space.IsNull(state2));
+  EXPECT_EQ(current_device(), 0);
+
+  state_space.SetAllZeros(state1);  // Vector::assign
+  EXPECT_EQ(current_device(), 0);
+
+  state_space.SetAllZeros(state2);
+  state_space.Add(state1, state2);  // Vector::assign(vec, ...)
+  EXPECT_EQ(current_device(), 0);
+
+  state_space.InnerProduct(state1, state2);  // Vector::reduce(vec, ...)
+  EXPECT_EQ(current_device(), 0);
+
+  // ExpectationValue switches devices inside a Vector::reduce callback.
+  state_space.SetStateZero(state1);
+  const float pauli_z[8] = {1, 0, 0, 0, 0, 0, -1, 0};
+  Factory<float>().CreateSimulator().ExpectationValue({0}, pauli_z, state1);
+  EXPECT_EQ(current_device(), 0);
+}
+
 }  // namespace qsim
 
 int main(int argc, char** argv) {
