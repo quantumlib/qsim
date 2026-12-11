@@ -107,6 +107,10 @@ class VectorSpaceCuStateVecEx {
 
     Vector& operator=(Vector&& r) {
       if (this != &r) {
+        if (ptr_ != nullptr) {
+          ErrorCheck(custatevecExStateVectorDestroy(ptr_));
+        }
+
         mp_ = r.mp_;
         ptr_ = r.ptr_;
         wire_ordering_ = std::move(r.wire_ordering_);

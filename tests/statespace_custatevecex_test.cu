@@ -14,6 +14,8 @@
 
 #include "statespace_testfixture.h"
 
+#include <cstdint>
+
 #include <custatevecEx.h>
 
 #include "gtest/gtest.h"
@@ -106,6 +108,59 @@ TYPED_TEST(StateSpaceCuStateVecExTest, BulkSetAmplExclusion) {
 TYPED_TEST(StateSpaceCuStateVecExTest, BulkSetAmplDefault) {
 //  Not implemented.
 //  TestBulkSetAmplitudeDefault(factory);
+}
+
+// Regression test for https://github.com/quantumlib/qsim/issues/1146:
+// move-assigning over a live state must release the state it replaces.
+TEST(StateSpaceCuStateVecExTest, MoveAssignmentReleasesMemory) {
+  using StateSpace = Factory<float>::StateSpace;
+
+  const unsigned num_qubits = 24;  // 2^24 complex64 amplitudes = 128 MiB.
+  const int64_t state_bytes = (int64_t{1} << num_qubits) * 2 * sizeof(float);
+
+  // Free memory summed over all visible devices: the state may be split
+  // across several GPUs.
+  auto free_bytes = []() {
+    int current = 0, count = 0;
+    EXPECT_EQ(cudaGetDevice(&current), cudaSuccess);
+    EXPECT_EQ(cudaGetDeviceCount(&count), cudaSuccess);
+
+    int64_t total_free = 0;
+    for (int d = 0; d < count; ++d) {
+      size_t free = 0, total = 0;
+      EXPECT_EQ(cudaSetDevice(d), cudaSuccess);
+      EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      EXPECT_EQ(cudaMemGetInfo(&free, &total), cudaSuccess);
+      total_free += static_cast<int64_t>(free);
+    }
+
+    EXPECT_EQ(cudaSetDevice(current), cudaSuccess);
+    return total_free;
+  };
+
+  StateSpace state_space = Factory<float>().CreateStateSpace();
+
+  const int64_t baseline = free_bytes();
+
+  {
+    auto state = state_space.Create(num_qubits);
+    ASSERT_FALSE(state_space.IsNull(state));
+    state_space.SetStateZero(state);
+
+    for (unsigned i = 0; i < 4; ++i) {
+      state = state_space.Create(num_qubits);
+      ASSERT_FALSE(state_space.IsNull(state));
+      state_space.SetStateZero(state);
+    }
+
+    // Only one state should be live; a leak would hold five.
+    EXPECT_LT(baseline - free_bytes(), 2 * state_bytes);
+
+    state = StateSpace::Null();
+    EXPECT_LT(baseline - free_bytes(), state_bytes / 2);
+  }
+
+  EXPECT_LT(baseline - free_bytes(), state_bytes / 2);
 }
 
 }  // namespace qsim
