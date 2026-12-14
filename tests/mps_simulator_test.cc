@@ -910,6 +910,37 @@ TEST(MPSSimulator, ApplyFusedGateMiddle) {
   }
 }
 
+TEST(MPSSimulator, ApplyGate2BondDim2) {
+  auto sim = MPSSimulator<For, float>(1);
+  using MPSStateSpace = MPSSimulator<For, float>::MPSStateSpace_;
+  auto ss = MPSStateSpace(1);
+
+  auto mps = ss.Create(4, 2);
+  ss.SetStateZero(mps);
+
+  // Cirq::CX(c, t) expects little-endian (LSB first), whereas MPSSimulator
+  // orders qubits left-to-right (MSB first), so CX(i, i + 1) controls on i + 1.
+  auto h3 = Cirq::H<float>::Create(0, 3);
+  auto cx23 = Cirq::CX<float>::Create(1, 2, 3);
+  auto cx12 = Cirq::CX<float>::Create(2, 1, 2);
+  auto cx01 = Cirq::CX<float>::Create(3, 0, 1);
+
+  ApplyGate(sim, h3, mps);
+  ApplyGate(sim, cx23, mps);
+  ApplyGate(sim, cx12, mps);
+  ApplyGate(sim, cx01, mps);
+
+  // GHZ state (|0000> + |1111>) / sqrt(2) has Schmidt rank 2.
+  float wf[32];
+  ss.ToWaveFunction(mps, wf);
+  const float inv_sqrt2 = 0.70710677f;
+  for (unsigned i = 0; i < 16; ++i) {
+    float expected_re = (i == 0 || i == 15) ? inv_sqrt2 : 0.0f;
+    EXPECT_NEAR(wf[2 * i], expected_re, 1e-4);
+    EXPECT_NEAR(wf[2 * i + 1], 0.0f, 1e-4);
+  }
+}
+
 }  // namespace
 }  // namespace mps
 }  // namespace qsim

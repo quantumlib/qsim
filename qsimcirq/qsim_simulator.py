@@ -218,6 +218,8 @@ class QSimSimulator(
 
         # Deque of (
         #   <original cirq circuit>,
+        #   <translator fn name>,
+        #   <ordered qubits>,
         #   <translated qsim circuit>,
         #   <moment_gate_indices>
         # ) tuples.
@@ -727,7 +729,7 @@ class QSimSimulator(
             cirq.PauliSumLike,
             List[cirq.PauliSumLike],
         ],
-        param_resolver: cirq.ParamResolver,
+        param_resolver: cirq.ParamResolverOrSimilarType = None,
         qubit_order: cirq.QubitOrderOrList = cirq.QubitOrder.DEFAULT,
         initial_state: Any = None,
     ) -> List[List[float]]:
@@ -746,22 +748,19 @@ class QSimSimulator(
             initial_state: The initial state for the simulation. The form of
                 this state depends on the simulation implementation. See
                 documentation of the implementing class for details.
-            permit_terminal_measurements: If the provided circuit ends with
-                measurement(s), this method will generate an error unless this
-                is set to True. This is meant to prevent measurements from
-                ruining expectation value calculations.
 
         Returns:
             A list of expectation values for each moment m in the circuit,
             where value `n` corresponds to `indexed_observables[m][n]`.
 
         Raises:
-            ValueError if 'program' has terminal measurement(s) and
-            'permit_terminal_measurements' is False. (Note: We cannot test this
-            until Cirq's `are_any_measurements_terminal` is released.)
+            IndexError: if any key in `indexed_observables` is out of range for
+                the moments in `program`.
+            TypeError: if an invalid `initial_state` is provided.
+            ValueError: if `initial_state` size does not match `program`.
         """
-        if not isinstance(indexed_observables, Dict):
-            if not isinstance(indexed_observables, List):
+        if not isinstance(indexed_observables, dict):
+            if not isinstance(indexed_observables, (list, tuple)):
                 indexed_observables = [
                     (i, [indexed_observables]) for i, _ in enumerate(program)
                 ]
@@ -770,8 +769,15 @@ class QSimSimulator(
                     (i, indexed_observables) for i, _ in enumerate(program)
                 ]
         else:
+            num_moments = len(program)
+            for i in indexed_observables:
+                if i < 0 or i >= num_moments:
+                    raise IndexError(
+                        f"Moment index {i} out of range for circuit with "
+                        f"{num_moments} moments."
+                    )
             indexed_observables = [
-                (i, obs) if isinstance(obs, List) else (i, [obs])
+                (i, obs) if isinstance(obs, (list, tuple)) else (i, [obs])
                 for i, obs in indexed_observables.items()
             ]
         indexed_observables.sort(key=lambda x: x[0])
@@ -808,18 +814,21 @@ class QSimSimulator(
             raise TypeError("initial_state must be an int or state vector.")
 
         # Add noise to the circuit if a noise model was provided.
-        program = qsimc.QSimCircuit(
-            (
-                self.noise.noisy_moments(program, sorted(all_qubits))
-                if self.noise is not cirq.NO_NOISE
-                else program
-            ),
-        )
+        if self.noise is not cirq.NO_NOISE:
+            noisy_circuit = cirq.Circuit()
+            moment_end_indices = []
+            for moment_tree in self.noise.noisy_moments(program, sorted(all_qubits)):
+                noisy_circuit.append(moment_tree)
+                moment_end_indices.append(len(noisy_circuit) - 1)
+            program = qsimc.QSimCircuit(noisy_circuit)
+        else:
+            moment_end_indices = list(range(len(program)))
+            program = qsimc.QSimCircuit(program)
 
         options = {}
         options.update(self.qsim_options)
 
-        param_resolver = cirq.to_resolvers(param_resolver)
+        param_resolver = cirq.study.ParamResolver(param_resolver)
         if isinstance(initial_state, np.ndarray):
             if initial_state.dtype != np.complex64:
                 raise TypeError("initial_state vector must have dtype np.complex64.")
@@ -848,7 +857,9 @@ class QSimSimulator(
         )
         opsums_and_qubit_counts = []
         for m, opsum_qc in opsums_and_qcount_map.items():
-            pair = (opsum_reindex[m], opsum_qc)
+            end_moment = moment_end_indices[m]
+            end_gate = opsum_reindex[end_moment] if end_moment >= 0 else 0
+            pair = (end_gate, opsum_qc)
             opsums_and_qubit_counts.append(pair)
         options["s"] = self.get_seed()
 
@@ -863,13 +874,28 @@ class QSimSimulator(
         translator_fn_name: str,
         qubit_order: cirq.QubitOrderOrList,
     ):
+        ordered_qubits = cirq.QubitOrder.as_qubit_order(qubit_order).order_for(
+            circuit.all_qubits()
+        )
         # If the circuit is memoized, reuse the corresponding translated circuit.
-        for original, translated, moment_indices in self._translated_circuits:
-            if original == circuit:
+        for (
+            original,
+            cached_translator,
+            cached_order,
+            translated,
+            moment_indices,
+        ) in self._translated_circuits:
+            if (
+                cached_translator == translator_fn_name
+                and cached_order == ordered_qubits
+                and original == circuit
+            ):
                 return translated, moment_indices
 
         translator_fn = getattr(circuit, translator_fn_name)
-        translated, moment_indices = translator_fn(qubit_order)
-        self._translated_circuits.append((circuit, translated, moment_indices))
+        translated, moment_indices = translator_fn(ordered_qubits)
+        self._translated_circuits.append(
+            (circuit, translator_fn_name, ordered_qubits, translated, moment_indices)
+        )
 
         return translated, moment_indices
