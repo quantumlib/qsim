@@ -14,11 +14,9 @@
 
 upper_tabs:
 # Dropdown menu
-- name: "Software"
-  path: /software
+- name: "Qsim"
+  path: /qsim
   is_default: true
-  menu:
-  - include: /_book/menu_software.yaml
   lower_tabs:
    # Subsite tabs
    other:
