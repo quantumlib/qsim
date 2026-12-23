@@ -2289,16 +2289,27 @@ def test_1d_representation():
 
 
 def test_get_seed():
-    # Test range.
+    # Test range and Python int type.
     qsim_sim = qsimcirq.QSimSimulator(seed=42)
     for _ in range(100):
         seed = qsim_sim.get_seed()
+        assert isinstance(seed, int)
         assert 0 <= seed < 2**31 - 1
 
-    # Test determinism.
+    # Test determinism for int, Generator, and RandomState seeds.
     sim1 = qsimcirq.QSimSimulator(seed=42)
     sim2 = qsimcirq.QSimSimulator(seed=42)
+    sim_gen1 = qsimcirq.QSimSimulator(seed=np.random.default_rng(42))
+    sim_gen2 = qsimcirq.QSimSimulator(seed=np.random.default_rng(42))
     assert sim1.get_seed() == sim2.get_seed()
+    assert sim_gen1.get_seed() == sim_gen2.get_seed()
+
+    sim_rs1 = qsimcirq.QSimSimulator(seed=np.random.RandomState(42))
+    sim_rs2 = qsimcirq.QSimSimulator(seed=np.random.RandomState(42))
+    assert sim_rs1.get_seed() == sim_rs2.get_seed()
+
+    # Test default (None) seed.
+    assert 0 <= qsimcirq.QSimSimulator().get_seed() < 2**31 - 1
 
     # Test subsequent calls.
     sim = qsimcirq.QSimSimulator(seed=42)
