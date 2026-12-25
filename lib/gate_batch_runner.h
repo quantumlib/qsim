@@ -33,11 +33,9 @@
 //   tile index  Select which tile an amplitude belongs to; controls may stay
 //               here, but targets must be brought into the tile.
 //
-// The default lookahead planner walks the pending gates in circuit order and
-// admits each gate whose targets fit into the remap slots and that may
-// run before every gate deferred so far. It tries several starting sets of
-// remap slots ("seeds") and keeps the batch with the best score: gates
-// admitted minus an estimated swap cost.
+// The default planner computes each pending gate's backward causal cone,
+// packs compatible maximal cones into the remap slots, and selects the tile
+// maximizing retired gates minus an estimated swap cost.
 //
 // Reading guide:
 //
@@ -68,6 +66,7 @@
 #include <vector>
 
 #include "gate.h"
+#include "gate_batch_cone_planner.h"
 #include "gate_batch_mapping.h"
 #include "gate_batch_pending_gates.h"
 #include "gate_batch_planner.h"
@@ -116,10 +115,13 @@ struct GreedyQubitPlacement {
 
 }  // namespace gate_batch_internal
 
-// Derive from these defaults to override either algorithm independently.
-template <typename FP>
+// Derive from these defaults to override either algorithm independently, or
+// pass a planner template (for example LookaheadGateBatchPlanner) directly.
+template <typename FP,
+          template <typename...> class Planner =
+              gate_batch_internal::ConeGateBatchPlanner>
 struct DefaultGateBatchAlgorithms {
-  using GateBatchPlanner = gate_batch_internal::LookaheadGateBatchPlanner<FP>;
+  using GateBatchPlanner = Planner<FP>;
   using QubitPlacement = gate_batch_internal::GreedyQubitPlacement;
 };
 
