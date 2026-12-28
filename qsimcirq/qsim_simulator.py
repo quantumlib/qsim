@@ -177,7 +177,13 @@ class QSimSimulator(
                 'Keys {"c", "i", "s"} are reserved for internal use and cannot be '
                 "used in QSimCircuit instantiation."
             )
-        self._prng = cirq.value.parse_random_state(seed)
+        # cirq.value.parse_random_generator was added in cirq-core 1.8
+        # (Python >= 3.12); parse_random_state is deprecated in 1.9.
+        parse_rng = getattr(cirq.value, "parse_random_generator", None)
+        if parse_rng is not None:
+            self._prng = parse_rng(seed)
+        else:
+            self._prng = cirq.value.parse_random_state(seed)
         self.qsim_options = QSimOptions().as_dict()
         self.qsim_options.update(qsim_options)
         self.noise = cirq.NoiseModel.from_noise_model_like(noise)
@@ -225,7 +231,9 @@ class QSimSimulator(
 
     def get_seed(self):
         # Limit seed size to 32-bit integer for C++ conversion.
-        return self._prng.randint(2**31 - 1)
+        if isinstance(self._prng, np.random.Generator):
+            return int(self._prng.integers(2**31 - 1))
+        return int(self._prng.randint(2**31 - 1))
 
     def _run(
         self,
