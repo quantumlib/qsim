@@ -583,8 +583,8 @@ class QSimSimulator(
         numpy array returned by `simulate_into_1d_array`.
 
         Multi-device and multi-process simulations (`gpu_mode >= 2` running
-        on more than one GPU) have no single device buffer; accessing
-        `__cuda_array_interface__` on their results raises a RuntimeError.
+        on more than one GPU) have no single contiguous device buffer and
+        raise `RuntimeError` immediately before running the simulation.
 
         Returns:
             Tuple of (param resolver, device state, qubit order). The device
@@ -601,10 +601,10 @@ class QSimSimulator(
             TypeError: if `initial_state` is neither an int nor a
                 `np.complex64` numpy array.
             RuntimeError: if the simulation fails (e.g. the device state
-                could not be allocated). Additionally, accessing
-                `__cuda_array_interface__` on the returned object raises
-                RuntimeError if the state is spread across multiple devices
-                or has been freed.
+                could not be allocated) or if the state is spread across
+                multiple devices or processes. Accessing
+                `__cuda_array_interface__` or `num_qubits` after `free()`
+                also raises RuntimeError.
         """
         if not self.qsim_options["g"]:
             raise ValueError(

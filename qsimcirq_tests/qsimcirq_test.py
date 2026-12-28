@@ -1672,32 +1672,61 @@ def test_gpu_simulation_releases_device_memory(gpu_mode, module_name, use_device
         # other test workers would disturb the measurement.
         pytest.skip("Needs exclusive use of the GPU; run without pytest -n.")
     cupy = pytest.importorskip("cupy")
+    if use_device_array and gpu_mode >= 2 and cupy.cuda.runtime.getDeviceCount() > 1:
+        pytest.skip(
+            "simulate_into_device_array rejects multi-GPU cuStateVecEx runs "
+            "before simulation."
+        )
 
-    num_qubits = 20
+    num_qubits = 22
     state_bytes = np.dtype(np.complex64).itemsize * 2**num_qubits
     circuit = _build_asymmetric_entangled_circuit(cirq.LineQubit.range(num_qubits))
     options = qsimcirq.QSimOptions(use_gpu=True, gpu_mode=gpu_mode)
     sim = qsimcirq.QSimSimulator(qsim_options=options)
 
-    def run_once():
-        if use_device_array:
-            _, device_state, _ = sim.simulate_into_device_array(circuit)
-            device_state.free()
-        else:
-            sim.simulate(circuit)
+    if use_device_array:
+        # The first run lets the backend finish its one-time initialization.
+        _, warmup_state, _ = sim.simulate_into_device_array(circuit)
+        warmup_state.free()
+        del warmup_state
 
-    # The first run lets the backend finish its one-time initialization.
-    run_once()
-    free_before = _total_free_device_memory(cupy)
-    num_runs = 10
-    for _ in range(num_runs):
-        run_once()
-    lost = free_before - _total_free_device_memory(cupy)
-    # Fails if the runs leak half a state or more each, on average.
-    assert lost < num_runs * state_bytes // 2, (
-        f"{lost} B of device memory lost over {num_runs} runs; "
-        f"one state is {state_bytes} B."
-    )
+        free_before = _total_free_device_memory(cupy)
+        # Keep freed DeviceStateVector objects referenced until after the memory
+        # check so Python garbage collection cannot mask a broken free().
+        kept = []
+        num_runs = 10
+        for _ in range(num_runs):
+            free_before_run = _total_free_device_memory(cupy)
+            _, device_state, _ = sim.simulate_into_device_array(circuit)
+            free_while_alive = _total_free_device_memory(cupy)
+            allocated = free_before_run - free_while_alive
+            assert allocated >= state_bytes // 2, (
+                f"Expected at least {state_bytes // 2} B of device memory to "
+                f"be allocated before free(), observed {allocated} B."
+            )
+            device_state.free()
+            kept.append(device_state)
+
+        lost = free_before - _total_free_device_memory(cupy)
+        # Fails if free() does not release memory (objects are still in `kept`).
+        assert lost < num_runs * state_bytes // 2, (
+            f"{lost} B of device memory lost over {num_runs} runs; "
+            f"one state is {state_bytes} B."
+        )
+        assert len(kept) == num_runs
+    else:
+        # The first run lets the backend finish its one-time initialization.
+        sim.simulate(circuit)
+        free_before = _total_free_device_memory(cupy)
+        num_runs = 10
+        for _ in range(num_runs):
+            sim.simulate(circuit)
+        lost = free_before - _total_free_device_memory(cupy)
+        # Fails if the runs leak half a state or more each, on average.
+        assert lost < num_runs * state_bytes // 2, (
+            f"{lost} B of device memory lost over {num_runs} runs; "
+            f"one state is {state_bytes} B."
+        )
 
 
 def test_cirq_qsim_gpu_noisy_simulate_into_device_array():
@@ -1754,14 +1783,14 @@ def test_cirq_qsim_custatevecex_simulate_into_device_array():
     custatevecex_options = qsimcirq.QSimOptions(use_gpu=True, gpu_mode=2)
     sim = qsimcirq.QSimSimulator(qsim_options=custatevecex_options)
 
-    _, device_state, qubit_order = sim.simulate_into_device_array(circuit)
-
     if cupy.cuda.runtime.getDeviceCount() > 1:
         # With gpu_mode=2, cuStateVecEx spreads the state across all visible
-        # devices; there is no single contiguous device buffer to expose.
+        # devices; there is no single contiguous device buffer to expose, so
+        # simulate_into_device_array fails immediately before simulating.
         with pytest.raises(RuntimeError, match="no single contiguous device buffer"):
-            _ = device_state.__cuda_array_interface__
+            sim.simulate_into_device_array(circuit)
     else:
+        _, device_state, qubit_order = sim.simulate_into_device_array(circuit)
         expected = (
             cirq.Simulator()
             .simulate(circuit, qubit_order=qubit_order)

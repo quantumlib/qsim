@@ -55,13 +55,13 @@ PYBINDFLAGS_AVX2 = -mavx2 -mfma $(PYBINDFLAGS)
 PYBINDFLAGS_AVX512 = -mavx512f -mbmi2 $(PYBINDFLAGS)
 
 # The flags for the compilation of CUDA-specific Pybind11 interfaces
-PYBINDFLAGS_CUDA = -std=c++17 -x cu -Xcompiler "-Wall -shared -fPIC $(PYBIND_INCLUDES)"
+PYBINDFLAGS_CUDA = -std=c++17 -x cu -Xcompiler "-Wall -shared -fPIC -fvisibility=hidden -fvisibility-inlines-hidden $(PYBIND_INCLUDES)"
 
 # The flags for the compilation of cuStateVec-specific Pybind11 interfaces
 PYBINDFLAGS_CUSTATEVEC = $(CUSTATEVECFLAGS) $(PYBINDFLAGS_CUDA)
 
 # The flags for the compilation of HIP-specific Pybind11 interfaces
-PYBINDFLAGS_HIP = -std=c++17 -Wall -shared -fPIC $(PYBIND_INCLUDES)
+PYBINDFLAGS_HIP = -std=c++17 -Wall -shared -fPIC -fvisibility=hidden -fvisibility-inlines-hidden $(PYBIND_INCLUDES)
 
 # Check for nvcc to decide compilation mode.
 ifeq ($(shell which $(NVCC)),)

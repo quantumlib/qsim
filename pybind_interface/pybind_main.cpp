@@ -461,30 +461,48 @@ struct Releaser<false> {
 
 namespace {
 
-#ifdef __NVCC__
-// Saves the caller's active CUDA device on entry and restores it on scope
-// exit; optionally switches to a specific target device for the duration of
-// the scope. This prevents multi-device backends (such as cuStateVecEx, which
-// calls cudaSetDevice across devices without restoring the original device)
-// from leaking a changed current device to the Python process, and ensures
-// device-state operations (normal-order conversion and deallocation) always
-// execute on the device that owns the allocation.
-struct ScopedCudaDevice {
+#ifdef QSIM_DEVICE_STATE_BINDINGS
+// Saves the caller's active GPU device on entry and restores it on scope exit;
+// optionally switches to a specific target device for the duration of the
+// scope. Ensures device-state simulation, normal-order conversion, and
+// deallocation execute on the owning device without leaking a changed current
+// device back to the caller.
+struct ScopedGpuDevice {
   int prev_device = -1;
 
-  explicit ScopedCudaDevice(int target_device = -1) {
+  explicit ScopedGpuDevice(int target_device = -1) {
+#if defined(__NVCC__)
     if (cudaGetDevice(&prev_device) != cudaSuccess) {
       prev_device = -1;
     }
+#elif defined(__HIP__)
+    if (hipGetDevice(&prev_device) != hipSuccess) {
+      prev_device = -1;
+    }
+#endif
     if (target_device >= 0 && target_device != prev_device) {
-      cudaSetDevice(target_device);
+      set(target_device);
     }
   }
 
-  ~ScopedCudaDevice() {
+  ~ScopedGpuDevice() {
     if (prev_device >= 0) {
-      cudaSetDevice(prev_device);
+      set(prev_device);
     }
+  }
+
+  ScopedGpuDevice(const ScopedGpuDevice&) = delete;
+  ScopedGpuDevice& operator=(const ScopedGpuDevice&) = delete;
+
+  static void set(int device) {
+    if (device < 0) {
+      return;
+    }
+#if defined(__NVCC__)
+    cudaSetDevice(device);
+#elif defined(__HIP__)
+    hipSetDevice(device);
+#endif
   }
 };
 #endif
@@ -501,15 +519,6 @@ class SimulatorHelper {
   using State = StateSpace::State;
 
   SimulatorHelper() = delete;
-
-  ~SimulatorHelper() {
-#ifdef __NVCC__
-    ScopedCudaDevice guard(owning_device_);
-#endif
-    // Release the states now; in nvcc builds the owning device is current.
-    destroy_state(state);
-    destroy_state(scratch);
-  }
 
   template <typename StateType>
   static py::array_t<float> simulate_fullstate(
@@ -632,58 +641,49 @@ class SimulatorHelper {
   }
 
 #ifdef QSIM_DEVICE_STATE_BINDINGS
-  // Runs a fullstate simulation and returns a heap-allocated helper whose
-  // final state stays alive in device (GPU) memory. Returns nullptr if the
-  // simulation fails.
+  struct DeviceStateResult {
+    State state;
+    unsigned num_qubits;
+    int owning_device;
+  };
+
+  // Runs a fullstate simulation and returns the final state in normal
+  // (interleaved complex) order, still resident in device memory, together
+  // with its qubit count and owning GPU device ID. Fails immediately before
+  // simulating if the allocated state has no single contiguous device buffer
+  // (e.g. multi-device or multi-process cuStateVecEx runs).
   template <typename StateType>
-  static std::unique_ptr<SimulatorHelper> simulate_fullstate_device(
+  static DeviceStateResult simulate_fullstate_device(
       const py::dict &options, bool is_noisy, const StateType& input_state) {
-    std::unique_ptr<SimulatorHelper> helper(
-        new SimulatorHelper(options, is_noisy));
-    // IsNull distinguishes allocation failure here from the multi-device
-    // case, which device_ptr_normal_order() reports separately.
-    if (!helper->is_valid || StateSpace::IsNull(helper->state) ||
-        !helper->simulate(input_state)) {
-      return nullptr;
-    }
-    // Convert to normal (interleaved complex) order and synchronize eagerly
-    // on the device that owns the state, so subsequent reads via
-    // __cuda_array_interface__ require no device work and remain safe even
-    // if the caller has switched to a different active CUDA device.
-    helper->ensure_normal_order();
-    return helper;
-  }
+    ScopedGpuDevice restore_caller_device;
+    int owning_device = restore_caller_device.prev_device;
+    State final_state = StateSpace::Null();
+    unsigned num_qubits = 0;
+    {
+      auto helper = SimulatorHelper(options, is_noisy);
+      if (!helper.is_valid || StateSpace::IsNull(helper.state)) {
+        throw std::runtime_error("qsim simulation errored out.");
+      }
+      if (helper.state.device_ptr() == nullptr) {
+        throw std::runtime_error(
+            "This state has no single contiguous device buffer (multi-device "
+            "or multi-process simulation is not supported).");
+      }
+      if (!helper.simulate(input_state)) {
+        throw std::runtime_error("qsim simulation errored out.");
+      }
 
-  void ensure_normal_order() {
-    if (!normal_order_done_ && state.device_ptr() != nullptr) {
-#ifdef __NVCC__
-      ScopedCudaDevice guard(owning_device_);
-#endif
-      StateSpace state_space = factory.CreateStateSpace();
-      state_space.InternalToNormalOrder(state);
+      // Convert to normal (interleaved complex) order and synchronize eagerly
+      // on the owning device, and keep it active for helper teardown.
+      ScopedGpuDevice::set(owning_device);
+      StateSpace state_space = helper.factory.CreateStateSpace();
+      state_space.InternalToNormalOrder(helper.state);
       StateSpace::DeviceSync();
-      normal_order_done_ = true;
+      final_state = std::move(helper.state);
+      num_qubits = helper.num_qubits;
     }
-  }
-
-  // Returns the device pointer to the final state vector, converting the
-  // buffer to normal (interleaved complex) order in place on first call.
-  // The state must not be used for further simulation afterwards. Returns
-  // nullptr, without reordering the state, if the state has no single
-  // contiguous device buffer (e.g. multi-device or multi-process
-  // cuStateVecEx states).
-  void* device_ptr_normal_order() {
-    void* ptr = state.device_ptr();
-    if (ptr == nullptr) {
-      return nullptr;
-    }
-    ensure_normal_order();
-    // Re-query in case the reorder relocated the buffer.
-    return state.device_ptr();
-  }
-
-  unsigned get_num_qubits() const {
-    return num_qubits;
+    return DeviceStateResult{
+        std::move(final_state), num_qubits, owning_device};
   }
 #endif
 
@@ -692,10 +692,6 @@ class SimulatorHelper {
       : factory(Factory(options)),
         state(StateSpace::Null()),
         scratch(StateSpace::Null()) {
-#ifdef __NVCC__
-    ScopedCudaDevice restore_caller_device;
-    owning_device_ = restore_caller_device.prev_device;
-#endif
     bool denormals_are_zeros;
     is_valid = false;
     is_noisy = noisy;
@@ -731,27 +727,13 @@ class SimulatorHelper {
     }
   }
 
-  // Destroys the given state immediately, releasing its memory. Moving it into
-  // a temporary is used instead of assigning StateSpace::Null() because the
-  // cuStateVecEx vector's move assignment does not free the state it
-  // overwrites.
-  static void destroy_state(State& s) {
-    State doomed(std::move(s));
-  }
-
   void init_state(uint64_t input_state) {
-#ifdef __NVCC__
-    ScopedCudaDevice guard(owning_device_);
-#endif
     StateSpace state_space = factory.CreateStateSpace();
     state_space.SetAllZeros(state);
     state_space.SetAmpl(state, input_state, 1, 0);
   }
 
   void init_state(const py::array_t<float> &input_vector) {
-#ifdef __NVCC__
-    ScopedCudaDevice guard(owning_device_);
-#endif
     StateSpace state_space = factory.CreateStateSpace();
     uint64_t size = 2 * (uint64_t{1} << state.num_qubits());
     if (size < state_space.MinSize(state.num_qubits())) {
@@ -778,9 +760,6 @@ class SimulatorHelper {
 
   template <typename StateType>
   bool simulate(const StateType& input_state) {
-#ifdef __NVCC__
-    ScopedCudaDevice guard(owning_device_);
-#endif
     init_state(input_state);
     bool result = false;
 
@@ -801,9 +780,6 @@ class SimulatorHelper {
   }
 
   bool simulate_subcircuit(uint64_t begin, uint64_t end) {
-#ifdef __NVCC__
-    ScopedCudaDevice guard(owning_device_);
-#endif
     bool result = false;
 
     if (is_noisy) {
@@ -832,17 +808,11 @@ class SimulatorHelper {
   }
 
   std::vector<uint64_t> sample(uint64_t num_samples) {
-#ifdef __NVCC__
-    ScopedCudaDevice guard(owning_device_);
-#endif
     StateSpace state_space = factory.CreateStateSpace();
     return state_space.Sample(state, num_samples, seed);
   }
 
   py::array_t<float> release_state_to_python() {
-#ifdef __NVCC__
-    ScopedCudaDevice guard(owning_device_);
-#endif
     StateSpace state_space = factory.CreateStateSpace();
     state_space.InternalToNormalOrder(state);
     uint64_t fsv_size = 2 * (uint64_t{1} << num_qubits);
@@ -854,9 +824,6 @@ class SimulatorHelper {
   std::vector<std::complex<double>> get_expectation_value(
       const std::vector<std::tuple<std::vector<OpString<float>>,
                                    unsigned>>& opsums_and_qubit_counts) {
-#ifdef __NVCC__
-    ScopedCudaDevice guard(owning_device_);
-#endif
     Simulator simulator = factory.CreateSimulator();
     StateSpace state_space = factory.CreateStateSpace();
     using Fuser = MultiQubitGateFuser<IO>;
@@ -903,17 +870,6 @@ class SimulatorHelper {
 
   // Only set to "true" once initialization is complete.
   bool is_valid;
-
-#ifdef __NVCC__
-  int owning_device_ = -1;
-#endif
-
-#ifdef QSIM_DEVICE_STATE_BINDINGS
-  // Once set, the internal state layout has been irreversibly mutated to
-  // normal order (for the native CUDA backend); the state must not be used
-  // for further simulation or sampling.
-  bool normal_order_done_ = false;
-#endif
 };
 
 #ifdef QSIM_DEVICE_STATE_BINDINGS
@@ -925,43 +881,58 @@ class SimulatorHelper {
 //
 // Parameterized on Factory::Simulator and placed in the anonymous namespace so
 // that each compiled backend extension (qsim_cuda, qsim_custatevec,
-// qsim_custatevecex, qsim_hip) produces a distinct, internal-linkage C++
-// std::type_info and pybind11 never conflates instances across modules.
+// qsim_custatevecex, qsim_hip) produces a distinct C++ std::type_info (paired
+// with hidden symbol visibility and py::module_local()) and pybind11 never
+// conflates instances across modules.
 template <typename SimulatorTag = Factory::Simulator>
 class DeviceStateVectorImpl {
  public:
-  explicit DeviceStateVectorImpl(std::unique_ptr<SimulatorHelper> helper)
-      : helper_(std::move(helper)) {}
+  using State = SimulatorHelper::State;
+  using StateSpace = SimulatorHelper::StateSpace;
+
+  DeviceStateVectorImpl(State state, unsigned num_qubits, int owning_device)
+      : state_(std::move(state)),
+        num_qubits_(num_qubits),
+        owning_device_(owning_device) {}
+
+  ~DeviceStateVectorImpl() {
+    free();
+  }
+
+  DeviceStateVectorImpl(const DeviceStateVectorImpl&) = delete;
+  DeviceStateVectorImpl& operator=(const DeviceStateVectorImpl&) = delete;
 
   template <typename StateType>
   static std::unique_ptr<DeviceStateVectorImpl> simulate(
       const py::dict &options, bool is_noisy, const StateType& input_state) {
-    auto helper = SimulatorHelper::simulate_fullstate_device(
+    auto result = SimulatorHelper::simulate_fullstate_device(
         options, is_noisy, input_state);
-    if (helper == nullptr) {
-      throw std::runtime_error("qsim simulation errored out.");
-    }
-    return std::make_unique<DeviceStateVectorImpl>(std::move(helper));
+    return std::make_unique<DeviceStateVectorImpl>(
+        std::move(result.state), result.num_qubits, result.owning_device);
   }
 
   unsigned num_qubits() const {
     check_not_freed();
-    return helper_->get_num_qubits();
+    return num_qubits_;
   }
 
   bool is_freed() const {
-    return helper_ == nullptr;
+    return freed_;
   }
 
   // Releases the device memory immediately instead of waiting for garbage
   // collection. Idempotent.
   void free() {
-    helper_.reset();
+    if (!freed_) {
+      ScopedGpuDevice guard(owning_device_);
+      state_ = StateSpace::Null();
+      freed_ = true;
+    }
   }
 
   py::dict cuda_array_interface() {
     check_not_freed();
-    void* ptr = helper_->device_ptr_normal_order();
+    void* ptr = state_.device_ptr();
     if (ptr == nullptr) {
       throw std::runtime_error(
           "This state has no single contiguous device buffer (multi-device "
@@ -971,8 +942,7 @@ class DeviceStateVectorImpl {
     py::dict interface;
     // The "stream" key is intentionally omitted per CAI v3: the data is
     // fully synchronized (DeviceSync) before the pointer is exposed.
-    interface["shape"] =
-        py::make_tuple(uint64_t{1} << helper_->get_num_qubits());
+    interface["shape"] = py::make_tuple(uint64_t{1} << num_qubits_);
     interface["typestr"] = "<c8";
     // The buffer is intentionally exported as writable (read_only=false):
     // qsim performs no further reads of the state, so consumers may reuse
@@ -985,12 +955,15 @@ class DeviceStateVectorImpl {
 
  private:
   void check_not_freed() const {
-    if (helper_ == nullptr) {
+    if (freed_) {
       throw std::runtime_error("This DeviceStateVector has been freed.");
     }
   }
 
-  std::unique_ptr<SimulatorHelper> helper_;
+  State state_;
+  unsigned num_qubits_;
+  int owning_device_;
+  bool freed_ = false;
 };
 
 using DeviceStateVector = DeviceStateVectorImpl<Factory::Simulator>;
