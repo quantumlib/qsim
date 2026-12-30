@@ -1,0 +1,158 @@
+// Copyright 2026 Google LLC. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Benchmark application for the gate-batch runner.
+
+#include <algorithm>
+#include <complex>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
+#include <optional>
+#include <string>
+#include <unistd.h>
+
+#include "../lib/circuit.h"
+#include "../lib/circuit_qsim_parser.h"
+#include "../lib/formux.h"
+#include "../lib/fuser_mqubit.h"
+#include "../lib/gate_batch_backend_cpu.h"
+#include "../lib/gate_batch_runner.h"
+#include "../lib/io.h"
+#include "../lib/io_file.h"
+#include "../lib/operation.h"
+#include "../lib/qubit_layout.h"
+#include "../lib/simmux.h"
+#include "../lib/util_cpu.h"
+
+struct Options {
+  std::string circuit_file;
+  unsigned maxtime = std::numeric_limits<unsigned>::max();
+  unsigned seed = 1;
+  unsigned num_threads = 1;
+  unsigned max_fused_size = 3;
+  std::optional<unsigned> tile_qubits;
+  unsigned max_lookahead_seeds = 64;
+  unsigned verbosity = 0;
+  bool denormals_are_zeros = false;
+};
+
+Options GetOptions(int argc, char* argv[]) {
+  constexpr char usage[] =
+      "usage:\n  ./qsim_gate_batch -c circuit "
+      "-d maxtime -s seed -t threads "
+      "-f max_fused_size -l tile_qubits "
+      "-g max_lookahead_seeds -v verbosity -z\n";
+  Options opt;
+  int k;
+  while ((k = getopt(argc, argv, "c:d:s:t:f:l:g:v:z")) != -1) {
+    switch (k) {
+      case 'c':
+        opt.circuit_file = optarg;
+        break;
+      case 'd':
+        opt.maxtime = std::atoi(optarg);
+        break;
+      case 's':
+        opt.seed = std::atoi(optarg);
+        break;
+      case 't':
+        opt.num_threads = std::atoi(optarg);
+        break;
+      case 'f':
+        opt.max_fused_size = std::atoi(optarg);
+        break;
+      case 'l':
+        opt.tile_qubits = std::atoi(optarg);
+        break;
+      case 'g':
+        opt.max_lookahead_seeds = std::atoi(optarg);
+        break;
+      case 'v':
+        opt.verbosity = std::atoi(optarg);
+        break;
+      case 'z':
+        opt.denormals_are_zeros = true;
+        break;
+      default:
+        qsim::IO::errorf(usage);
+        exit(1);
+    }
+  }
+  if (opt.circuit_file.empty()) {
+    qsim::IO::errorf(usage);
+    exit(1);
+  }
+  return opt;
+}
+
+template <typename StateSpace, typename QubitMappedState>
+void PrintAmplitudes(
+    unsigned num_qubits, const StateSpace& state_space,
+    const QubitMappedState& state) {
+  static constexpr char const* bits[8] = {
+      "000", "001", "010", "011", "100", "101", "110", "111",
+  };
+  const auto size = std::min(uint64_t{8}, uint64_t{1} << num_qubits);
+  const auto s = 3 - std::min(unsigned{3}, num_qubits);
+  for (uint64_t i = 0; i < size; ++i) {
+    auto a = state.GetAmpl(state_space, i);
+    qsim::IO::messagef(
+        "%s:%16.8g%16.8g%16.8g\n", bits[i] + s, std::real(a), std::imag(a),
+        std::norm(a));
+  }
+}
+
+int main(int argc, char* argv[]) {
+  using namespace qsim;
+
+  auto opt = GetOptions(argc, argv);
+
+  Circuit<Operation<float>> circuit;
+  if (!CircuitQsimParser<IOFile>::FromFile(
+          opt.maxtime, opt.circuit_file, circuit)) {
+    return 1;
+  }
+
+  if (opt.denormals_are_zeros) {
+    SetFlushToZeroAndDenormalsAreZeros();
+  }
+
+  using Backend = CpuGateBatchBackend<IO, Simulator<For>>;
+  using StateSpace = Backend::StateSpace;
+  using Fuser = MultiQubitGateFuser<IO>;
+  using Runner = GateBatchRunner<IO, Fuser, Backend>;
+
+  StateSpace state_space(opt.num_threads);
+  Runner::QubitMappedState state(state_space.Create(circuit.num_qubits));
+  if (state_space.IsNull(state.state)) {
+    IO::errorf("not enough memory: is the number of qubits too large?\n");
+    return 1;
+  }
+  state_space.SetStateZero(state.state);
+
+  Runner::Parameter param;
+  param.max_fused_size = opt.max_fused_size;
+  param.seed = opt.seed;
+  param.tile_qubits = opt.tile_qubits;
+  param.max_lookahead_seeds = opt.max_lookahead_seeds;
+  param.num_threads = opt.num_threads;
+  param.verbosity = opt.verbosity;
+
+  if (Runner::Run(param, circuit, state)) {
+    PrintAmplitudes(circuit.num_qubits, state_space, state);
+  }
+
+  return 0;
+}
