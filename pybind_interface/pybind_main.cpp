@@ -17,7 +17,9 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <cstdint>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -457,6 +459,54 @@ struct Releaser<false> {
   }
 };
 
+namespace {
+
+#ifdef QSIM_DEVICE_STATE_BINDINGS
+// Saves the caller's active GPU device on entry and restores it on scope exit;
+// optionally switches to a specific target device for the duration of the
+// scope. Ensures device-state simulation, normal-order conversion, and
+// deallocation execute on the owning device without leaking a changed current
+// device back to the caller.
+struct ScopedGpuDevice {
+  int prev_device = -1;
+
+  explicit ScopedGpuDevice(int target_device = -1) {
+#if defined(__NVCC__)
+    if (cudaGetDevice(&prev_device) != cudaSuccess) {
+      prev_device = -1;
+    }
+#elif defined(__HIP__)
+    if (hipGetDevice(&prev_device) != hipSuccess) {
+      prev_device = -1;
+    }
+#endif
+    if (target_device >= 0 && target_device != prev_device) {
+      set(target_device);
+    }
+  }
+
+  ~ScopedGpuDevice() {
+    if (prev_device >= 0) {
+      set(prev_device);
+    }
+  }
+
+  ScopedGpuDevice(const ScopedGpuDevice&) = delete;
+  ScopedGpuDevice& operator=(const ScopedGpuDevice&) = delete;
+
+  static void set(int device) {
+    if (device < 0) {
+      return;
+    }
+#if defined(__NVCC__)
+    cudaSetDevice(device);
+#elif defined(__HIP__)
+    hipSetDevice(device);
+#endif
+  }
+};
+#endif
+
 // Helper class for simulating circuits of all types.
 class SimulatorHelper {
  public:
@@ -589,6 +639,53 @@ class SimulatorHelper {
     }
     return results;
   }
+
+#ifdef QSIM_DEVICE_STATE_BINDINGS
+  struct DeviceStateResult {
+    State state;
+    unsigned num_qubits;
+    int owning_device;
+  };
+
+  // Runs a fullstate simulation and returns the final state in normal
+  // (interleaved complex) order, still resident in device memory, together
+  // with its qubit count and owning GPU device ID. Fails immediately before
+  // simulating if the allocated state has no single contiguous device buffer
+  // (e.g. multi-device or multi-process cuStateVecEx runs).
+  template <typename StateType>
+  static DeviceStateResult simulate_fullstate_device(
+      const py::dict &options, bool is_noisy, const StateType& input_state) {
+    ScopedGpuDevice restore_caller_device;
+    int owning_device = restore_caller_device.prev_device;
+    State final_state = StateSpace::Null();
+    unsigned num_qubits = 0;
+    {
+      auto helper = SimulatorHelper(options, is_noisy);
+      if (!helper.is_valid || StateSpace::IsNull(helper.state)) {
+        throw std::runtime_error("qsim simulation errored out.");
+      }
+      if (helper.state.device_ptr() == nullptr) {
+        throw std::runtime_error(
+            "This state has no single contiguous device buffer (multi-device "
+            "or multi-process simulation is not supported).");
+      }
+      if (!helper.simulate(input_state)) {
+        throw std::runtime_error("qsim simulation errored out.");
+      }
+
+      // Convert to normal (interleaved complex) order and synchronize eagerly
+      // on the owning device, and keep it active for helper teardown.
+      ScopedGpuDevice::set(owning_device);
+      StateSpace state_space = helper.factory.CreateStateSpace();
+      state_space.InternalToNormalOrder(helper.state);
+      StateSpace::DeviceSync();
+      final_state = std::move(helper.state);
+      num_qubits = helper.num_qubits;
+    }
+    return DeviceStateResult{
+        std::move(final_state), num_qubits, owning_device};
+  }
+#endif
 
  private:
   SimulatorHelper(const py::dict &options, bool noisy)
@@ -774,6 +871,166 @@ class SimulatorHelper {
   // Only set to "true" once initialization is complete.
   bool is_valid;
 };
+
+#ifdef QSIM_DEVICE_STATE_BINDINGS
+
+// Owns the final state of a fullstate simulation in device (GPU) memory and
+// exposes it through the CUDA Array Interface (version 3), so that libraries
+// such as CuPy, Numba and PyTorch can consume the state without copying it
+// to the host. See https://github.com/quantumlib/qsim/issues/836.
+//
+// Parameterized on Factory::Simulator and placed in the anonymous namespace so
+// that each compiled backend extension (qsim_cuda, qsim_custatevec,
+// qsim_custatevecex, qsim_hip) produces a distinct C++ std::type_info (paired
+// with hidden symbol visibility and py::module_local()) and pybind11 never
+// conflates instances across modules.
+template <typename SimulatorTag = Factory::Simulator>
+class DeviceStateVectorImpl {
+ public:
+  using State = SimulatorHelper::State;
+  using StateSpace = SimulatorHelper::StateSpace;
+
+  DeviceStateVectorImpl(State state, unsigned num_qubits, int owning_device)
+      : state_(std::move(state)),
+        num_qubits_(num_qubits),
+        owning_device_(owning_device) {}
+
+  ~DeviceStateVectorImpl() {
+    free();
+  }
+
+  DeviceStateVectorImpl(const DeviceStateVectorImpl&) = delete;
+  DeviceStateVectorImpl& operator=(const DeviceStateVectorImpl&) = delete;
+
+  template <typename StateType>
+  static std::unique_ptr<DeviceStateVectorImpl> simulate(
+      const py::dict &options, bool is_noisy, const StateType& input_state) {
+    auto result = SimulatorHelper::simulate_fullstate_device(
+        options, is_noisy, input_state);
+    return std::make_unique<DeviceStateVectorImpl>(
+        std::move(result.state), result.num_qubits, result.owning_device);
+  }
+
+  unsigned num_qubits() const {
+    check_not_freed();
+    return num_qubits_;
+  }
+
+  bool is_freed() const {
+    return freed_;
+  }
+
+  // Releases the device memory immediately instead of waiting for garbage
+  // collection. Idempotent.
+  void free() {
+    if (!freed_) {
+      ScopedGpuDevice guard(owning_device_);
+      state_ = StateSpace::Null();
+      freed_ = true;
+    }
+  }
+
+  py::dict cuda_array_interface() {
+    check_not_freed();
+    void* ptr = state_.device_ptr();
+    if (ptr == nullptr) {
+      throw std::runtime_error(
+          "This state has no single contiguous device buffer (multi-device "
+          "or multi-process simulation is not supported).");
+    }
+
+    py::dict interface;
+    // The "stream" key is intentionally omitted per CAI v3: the data is
+    // fully synchronized (DeviceSync) before the pointer is exposed.
+    interface["shape"] = py::make_tuple(uint64_t{1} << num_qubits_);
+    interface["typestr"] = "<c8";
+    // The buffer is intentionally exported as writable (read_only=false):
+    // qsim performs no further reads of the state, so consumers may reuse
+    // the memory in place.
+    interface["data"] =
+        py::make_tuple(reinterpret_cast<std::uintptr_t>(ptr), false);
+    interface["version"] = 3;
+    return interface;
+  }
+
+ private:
+  void check_not_freed() const {
+    if (freed_) {
+      throw std::runtime_error("This DeviceStateVector has been freed.");
+    }
+  }
+
+  State state_;
+  unsigned num_qubits_;
+  int owning_device_;
+  bool freed_ = false;
+};
+
+using DeviceStateVector = DeviceStateVectorImpl<Factory::Simulator>;
+
+#endif
+
+}  // namespace
+
+#ifdef QSIM_DEVICE_STATE_BINDINGS
+
+void bind_device_state_vector(py::module_& m) {
+  // module_local: several GPU modules (e.g. qsim_cuda and qsim_custatevec)
+  // may be loaded into the same process and each registers DeviceStateVector;
+  // combined with DeviceStateVectorImpl<Factory::Simulator> in the anonymous
+  // namespace (internal linkage + distinct mangled typeinfo per backend),
+  // pybind11 isolates both type registration and instance type-checking across
+  // extension modules.
+  py::class_<DeviceStateVector>(
+      m, "DeviceStateVector", py::module_local(),
+      "Final state vector of a simulation, held in device (GPU) memory. "
+      "After free(), all properties and methods except is_freed and "
+      "free() itself raise RuntimeError.")
+      .def_property_readonly("__cuda_array_interface__",
+                             &DeviceStateVector::cuda_array_interface)
+      .def_property_readonly("num_qubits", &DeviceStateVector::num_qubits,
+                             "Number of qubits in the state vector. Raises "
+                             "RuntimeError if the state has been freed.")
+      .def_property_readonly("is_freed", &DeviceStateVector::is_freed,
+                             "Whether the device memory has been released. "
+                             "Always safe to access, even after free().")
+      .def("free", &DeviceStateVector::free,
+           "Releases the device memory held by this object. Idempotent; "
+           "afterwards all other properties and methods raise RuntimeError. "
+           "WARNING: any view previously created from "
+           "__cuda_array_interface__ (e.g. via cupy.asarray) becomes a "
+           "dangling device pointer; drop all such views, and synchronize "
+           "any streams still reading the buffer, before calling free().");
+
+  m.def(
+      "qsim_simulate_fullstate_device",
+      [](const py::dict &options, uint64_t input_state) {
+        return DeviceStateVector::simulate(options, false, input_state);
+      },
+      "Call the qsim simulator, keeping the final state in device memory");
+  m.def(
+      "qsim_simulate_fullstate_device",
+      [](const py::dict &options, const py::array_t<float> &input_vector) {
+        return DeviceStateVector::simulate(options, false, input_vector);
+      },
+      "Call the qsim simulator, keeping the final state in device memory");
+  m.def(
+      "qtrajectory_simulate_fullstate_device",
+      [](const py::dict &options, uint64_t input_state) {
+        return DeviceStateVector::simulate(options, true, input_state);
+      },
+      "Call the qtrajectory simulator, keeping the final state in device "
+      "memory");
+  m.def(
+      "qtrajectory_simulate_fullstate_device",
+      [](const py::dict &options, const py::array_t<float> &input_vector) {
+        return DeviceStateVector::simulate(options, true, input_vector);
+      },
+      "Call the qtrajectory simulator, keeping the final state in device "
+      "memory");
+}
+
+#endif  // QSIM_DEVICE_STATE_BINDINGS
 
 // Methods for simulating full state vectors.
 

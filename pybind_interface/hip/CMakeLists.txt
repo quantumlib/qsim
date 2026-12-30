@@ -34,6 +34,9 @@ include_directories(${PYTHON_INCLUDE_DIRS} ${pybind11_SOURCE_DIR}/include)
 hip_add_library(qsim_hip MODULE pybind_main_hip.cpp)
 
 set_target_properties(qsim_hip PROPERTIES
+       CXX_VISIBILITY_PRESET hidden
+       HIP_VISIBILITY_PRESET hidden
+       VISIBILITY_INLINES_HIDDEN ON
        PREFIX "${PYTHON_MODULE_PREFIX}"
        SUFFIX "${PYTHON_MODULE_EXTENSION}"
 )

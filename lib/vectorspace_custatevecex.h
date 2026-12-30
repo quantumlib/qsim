@@ -107,6 +107,10 @@ class VectorSpaceCuStateVecEx {
 
     Vector& operator=(Vector&& r) {
       if (this != &r) {
+        if (ptr_ != nullptr) {
+          ErrorCheck(custatevecExStateVectorDestroy(ptr_));
+        }
+
         mp_ = r.mp_;
         ptr_ = r.ptr_;
         wire_ordering_ = std::move(r.wire_ordering_);
@@ -158,6 +162,17 @@ class VectorSpaceCuStateVecEx {
 
     static constexpr bool requires_copy_to_host() {
       return true;
+    }
+
+    // Raw pointer to device (GPU) memory. Only meaningful in single-device
+    // mode; the state has no single contiguous device buffer when it is
+    // distributed across multiple devices or processes. Ownership is
+    // retained by this vector.
+    void* device_ptr() const {
+      if (distr_type_ != kSingleDevice) {
+        return nullptr;
+      }
+      return get_resources(0).device_ptr;
     }
 
     const auto& get_wire_ordering() const {
