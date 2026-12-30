@@ -504,6 +504,65 @@ for key, val in sorted(res.histogram(key='m').items()):
   RunBatch(ncircuit, expected_results);
 }
 
+TEST(ChannelsCirqTest, MultiQubitDepolarizingNonZeroQubits) {
+  using Op = qsim::Operation<float>;
+  using Sim = Factory<For>::Simulator;
+  using SS = Sim::StateSpace;
+  using St = SS::State;
+  using QT = QuantumTrajectorySimulator<
+      IO, QSimRunner<IO, MultiQubitGateFuser<IO>, Factory<For>>>;
+
+  unsigned num_qubits = 4;
+  unsigned num_threads = 1;
+
+  // Deterministic bit-flip on qubits {1, 3} via AsymmetricDepolarizingChannel.
+  auto asym_channel =
+      Cirq::asymmetric_depolarize<float>(1.0, 0.0, 0.0).Create(0, {1, 3});
+  ASSERT_EQ(asym_channel.kops.size(), 16u);
+
+  Circuit<Op> asym_circuit{
+    num_qubits,
+    {asym_channel, CreateMeasurement(1, {0, 1, 2, 3})},
+  };
+
+  QT::Parameter param;
+  param.collect_mea_stat = true;
+  Sim simulator(num_threads);
+  SS state_space(num_threads);
+
+  std::vector<unsigned> asym_hist(1 << num_qubits, 0);
+  auto measure = [](uint64_t r, const St& state,
+                    const QT::Stat& stat,
+                    std::vector<unsigned>& histogram) {
+    ASSERT_EQ(stat.samples.size(), 1u);
+    ++histogram[stat.samples[0]];
+  };
+
+  EXPECT_TRUE(QT::RunBatch(param, asym_circuit, 0, 16, state_space,
+                           simulator, measure, asym_hist));
+  // Qubits 1 and 3 must flip -> bitmask (1 << 1) | (1 << 3) = 10.
+  EXPECT_EQ(asym_hist[10], 16u);
+
+  // Uniform depolarizing channel on {1, 3} must never disturb qubits {0, 2}.
+  auto dep_channel = Cirq::depolarize<float>(0.75).Create(0, {1, 3});
+  Circuit<Op> dep_circuit{
+    num_qubits,
+    {dep_channel, CreateMeasurement(1, {0, 1, 2, 3})},
+  };
+
+  std::vector<unsigned> dep_hist(1 << num_qubits, 0);
+  unsigned num_reps = 200;
+  EXPECT_TRUE(QT::RunBatch(param, dep_circuit, 0, num_reps,
+                           state_space, simulator, measure, dep_hist));
+  unsigned non_target_mask = (1u << 0) | (1u << 2);
+  for (unsigned b = 0; b < dep_hist.size(); ++b) {
+    if ((b & non_target_mask) != 0) {
+      EXPECT_EQ(dep_hist[b], 0u);
+    }
+  }
+  EXPECT_GT(dep_hist[10], 0u);
+}
+
 }  // namespace qsim
 
 int main(int argc, char** argv) {

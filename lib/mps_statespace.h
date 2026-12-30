@@ -22,6 +22,7 @@
 #include <malloc.h>
 #endif
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -100,12 +101,19 @@ class MPSStateSpace {
 
   // Requires num_qubits >= 2 and bond_dim >= 2.
   static MPS Create(unsigned num_qubits, unsigned bond_dim) {
+    if (num_qubits < 2 || bond_dim < 2) {
+      return MPS{Pointer{nullptr, &detail::free}, 0, 0};
+    }
     auto end_sizes = 2 * 4 * bond_dim;
-    auto internal_sizes = 4 * bond_dim * bond_dim * (num_qubits + 1);
-    // Use three extra "internal style" blocks past the end of the
-    //   working allocation for scratch space. Needed for gate
-    //   application.
-    auto size = sizeof(fp_type) * (end_sizes + internal_sizes);
+    auto internal_sizes = 4 * bond_dim * bond_dim * (num_qubits - 2);
+    // Reserve three extra "internal style" blocks past the end of the working
+    // allocation for scratch space, ensuring enough room beyond 8 * bond_dim^2
+    // for the 4x4 complex matrix (32 fp_type values) used when bond_dim == 2.
+    auto scratch_sizes = std::max<std::size_t>(
+        12 * std::size_t{bond_dim} * bond_dim,
+        8 * std::size_t{bond_dim} * bond_dim + 32);
+    std::size_t size = sizeof(fp_type) *
+        (std::size_t{end_sizes} + internal_sizes + scratch_sizes);
 
 #ifdef _WIN32
     Pointer ptr{(fp_type*)_aligned_malloc(size, 64), &detail::free};
@@ -384,12 +392,12 @@ class MPSStateSpace {
     const auto num_qubits = state.num_qubits();
     const auto end = Size(state);
     const auto left_frontier_offset = GetBlockOffset(state, num_qubits + 1);
-    std::default_random_engine generator;
     fp_type* state_raw = state.get();
     fp_type* scratch_raw = scratch.get();
     fp_type* scratch2_raw = scratch2.get();
     fp_type rdm[8];
 
+    sample->clear();
     sample->reserve(num_qubits);
     Copy(state, scratch);
     Copy(state, scratch2);
@@ -549,7 +557,7 @@ class MPSStateSpace {
                      unsigned num_samples, unsigned seed,
                      std::vector<std::vector<bool>>* results) {
     std::mt19937 rand_source(seed);
-    results->reserve(num_samples);
+    results->resize(num_samples);
     for (unsigned i = 0; i < num_samples; i++) {
       SampleOnce(state, scratch, scratch2, &rand_source, &(*results)[i]);
     }

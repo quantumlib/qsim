@@ -78,15 +78,15 @@ struct AsymmetricDepolarizingChannel {
           break;
         case 1:
           prob *= p_x;
-          kop.ops.push_back(X<fp_type>::Create(time, q));
+          kop.ops.push_back(X<fp_type>::Create(time, qubits[q]));
           break;
         case 2:
           prob *= p_y;
-          kop.ops.push_back(Y<fp_type>::Create(time, q));
+          kop.ops.push_back(Y<fp_type>::Create(time, qubits[q]));
           break;
         case 3:
           prob *= p_z;
-          kop.ops.push_back(Z<fp_type>::Create(time, q));
+          kop.ops.push_back(Z<fp_type>::Create(time, qubits[q]));
           break;
         }
       }
@@ -171,15 +171,15 @@ struct DepolarizingChannel {
           break;
         case 1:
           prob *= p2;
-          kop.ops.push_back(X<fp_type>::Create(time, q));
+          kop.ops.push_back(X<fp_type>::Create(time, qubits[q]));
           break;
         case 2:
           prob *= p2;
-          kop.ops.push_back(Y<fp_type>::Create(time, q));
+          kop.ops.push_back(Y<fp_type>::Create(time, qubits[q]));
           break;
         case 3:
           prob *= p2;
-          kop.ops.push_back(Z<fp_type>::Create(time, q));
+          kop.ops.push_back(Z<fp_type>::Create(time, qubits[q]));
           break;
         }
       }
