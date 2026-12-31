@@ -15,6 +15,8 @@
 #ifndef UTIL_CUSTATEVECEX_H_
 #define UTIL_CUSTATEVECEX_H_
 
+#include <cuda_runtime.h>
+
 #include <custatevecEx.h>
 #include <custatevecEx_ext.h>
 
@@ -31,6 +33,32 @@ inline void ErrorAssert(
     exit(code);
   }
 }
+
+/**
+ * Saves the calling thread's current CUDA device on construction and makes
+ * it current again on destruction, so that code which switches devices
+ * internally does not leak that change to the caller.
+ */
+class CudaDeviceRestorer {
+ public:
+  CudaDeviceRestorer() {
+    if (cudaGetDevice(&device_) != cudaSuccess) {
+      device_ = -1;
+    }
+  }
+
+  ~CudaDeviceRestorer() {
+    if (device_ >= 0) {
+      cudaSetDevice(device_);
+    }
+  }
+
+  CudaDeviceRestorer(const CudaDeviceRestorer&) = delete;
+  CudaDeviceRestorer& operator=(const CudaDeviceRestorer&) = delete;
+
+ private:
+  int device_ = -1;
+};
 
 inline unsigned get_num_global_qubits(unsigned num_devices) {
   unsigned num_global_qubits = 0;

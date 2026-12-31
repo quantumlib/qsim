@@ -188,6 +188,9 @@ class VectorSpaceCuStateVecEx {
 
     template <typename Callback>
     void assign(Callback&& callback) const {
+      // This switches devices below; restore the caller's device on return.
+      CudaDeviceRestorer device_restorer;
+
       if (distr_type_ == kMultiProcess) {
         unsigned num_devices = 1;
         std::vector<int32_t> substate_indices(num_devices);
@@ -227,6 +230,9 @@ class VectorSpaceCuStateVecEx {
     auto reduce(Callback&& callback) const {
       using ResultType = std::invoke_result_t<Callback, unsigned,
                                               CuStateVecResources>;
+
+      // This switches devices below; restore the caller's device on return.
+      CudaDeviceRestorer device_restorer;
 
       if (distr_type_ == kMultiProcess) {
         unsigned num_devices = 1;
@@ -276,6 +282,9 @@ class VectorSpaceCuStateVecEx {
 
     template <typename Callback>
     void assign(const Vector& vec, Callback&& callback) const {
+      // This switches devices below; restore the caller's device on return.
+      CudaDeviceRestorer device_restorer;
+
       if (distr_type_ == kMultiProcess) {
         unsigned num_devices = 1;
         std::vector<int32_t> substate_indices(num_devices);
@@ -318,6 +327,9 @@ class VectorSpaceCuStateVecEx {
       using ResultType = std::invoke_result_t<Callback, unsigned,
                                               CuStateVecResources,
                                               CuStateVecResources>;
+
+      // This switches devices below; restore the caller's device on return.
+      CudaDeviceRestorer device_restorer;
 
       if (distr_type_ == kMultiProcess) {
         unsigned num_devices = 1;
