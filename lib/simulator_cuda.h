@@ -870,7 +870,7 @@ class SimulatorCUDA final {
     }
 
     unsigned i = ai;
-    unsigned j = effective_low_qs;
+    unsigned j = qi;
 
     while (ei < num_effective_qs) {
       eqs[ei++] = qs[j++];

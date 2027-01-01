@@ -1445,6 +1445,30 @@ def test_cirq_qsim_gpu_simulate():
     )
 
 
+def test_cirq_qsim_gpu_controlled_gate_with_low_control():
+    if qsimcirq.qsim_gpu is None:
+        pytest.skip("GPU is not available for testing.")
+    qubits = cirq.LineQubit.range(9)
+    # qsim qubit i is qubits[8 - i]: targets 5, 6, 8 and control 1.
+    matrix = cirq.testing.random_unitary(8, random_state=1)
+    cirq_circuit = cirq.Circuit(
+        cirq.H.on_each(*qubits),
+        cirq.T.on_each(*qubits[::2]),
+        cirq.MatrixGate(matrix)
+        .on(qubits[3], qubits[2], qubits[0])
+        .controlled_by(qubits[7]),
+    )
+
+    gpu_options = qsimcirq.QSimOptions(use_gpu=True)
+    qsimGpuSim = qsimcirq.QSimSimulator(qsim_options=gpu_options)
+    result = qsimGpuSim.simulate(cirq_circuit)
+
+    cirq_result = cirq.Simulator().simulate(cirq_circuit)
+    assert cirq.linalg.allclose_up_to_global_phase(
+        result.state_vector(), cirq_result.state_vector(), atol=1.0e-6
+    )
+
+
 def test_cirq_qsim_gpu_expectation_values():
     if qsimcirq.qsim_gpu is None:
         pytest.skip("GPU is not available for testing.")
